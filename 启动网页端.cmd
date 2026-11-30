@@ -9,9 +9,13 @@ rem 识别提速排查：打开后每帧把 guard/pre/yolo/reg/assoc 耗时写�
 rem 只多 5 次 perf_counter，不影响帧率；排查完把下面这行注释掉即可
 set "LIE_TRACK_PROFILE=1"
 
-rem FP16（默认关）：实测推理省 12%，但 1/33 帧的候选框数会变，对靠候选集做身份判别有风险。
-rem 做 A/B 时把下面这行打开，打完一局再注释回去，用日志里的 stage_ms.yolo 对比。
-rem set "LIE_YOLO_HALF=1"
+rem 推理加速开关（默认关，两档：fp32 predict / fp16+CUDA Graph）
+rem D-038 实测：fp16 单独开是负优化（慢 2.9 ms），必须和 CUDA Graph 组合才有收益。
+rem 打开下面这行 = fp16+Graph（D-040：离线整帧 32.2 -> 23.6 ms）。
+rem 打完一局先看日志 runtime.execution.inference.mode 是否为 "fp16-graph"，
+rem 再比 stage_ms.yolo（口径最干净）；回退只要把这行注释掉。
+rem set "LIE_YOLO_GRAPH=1"
+rem 旧的 LIE_YOLO_HALF=1 仍可用，但已被自动升级成同一个组合档（不再存在 fp16 eager 这一档）。
 
 rem ============================================================
 rem  1. 挑一个真正装了依赖的 Python（拿错解释器就会 No module named cv2）

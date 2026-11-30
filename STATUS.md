@@ -3,7 +3,13 @@
 最后更新：2026-11-30
 
 ## 已完成
-### 本次：fp16+Graph 接入主链路（默认关，`LIE_YOLO_GRAPH=1` 开）——整帧 32.2 → 23.6 ms，精度与 D-039 同构（D-040）
+### 本次：19:31 / 19:32 两局实机是 **fp32 基线**（开关没开），且整机比 17:25 慢 1.5×，不能当基准
+- `runtime.execution.inference` = `{"requested":"fp32","mode":"fp32-eager","graph":null}`：两局同一进程（9568）连跑，**环境变量没生效**。`启动网页端.cmd` 里当时只有被注释的 `LIE_YOLO_HALF`、**没有 `LIE_YOLO_GRAPH` 写法** → 已补上注释开关（含回退说明）。
+- **全阶段同步变慢**：`total` 35.27 → 53.09 / 51.64 ms；`yolo` 19.05 → 27.13 / 27.15；`reg` 7.62 → 11.93 / 11.37；`assoc` 5.10 → 9.04 / 8.23；连纯 CPU 的 `guard` 1.40 → 2.39 / 2.29（**+70%**），`cpu`(TSC) 32.81 → 48.63（**1.48×**），`wait` 占比仍 8%（不是抢 GIL）。离线同代码 `profile_tracker_frame --yolo` = **25.34 ms**、`detect` p50 **14.16 ms**（D-040 记 15.06）→ **不是代码回归，是整机状态**。所以这两局的 18.7 / 19.2 fps 不能用来评估 D-040 收益；A/B 必须**同一时段交替跑**。
+- **日志盲区**：`motion.motion_params` 实机是 `{}`（`_motion_params()` 没进 telemetry），`output_hz` / `pause` 到底开没开**日志查不到**；250 Hz 与停顿节奏的 A/B 目前只能靠网页状态行。与「会话日志记 `streamer_count`」是同一类缺口。
+- 质量面正常：`false_lock` 空、`warnings` 空；候选框 14.65 / 14.89（17:25 是 14.45）；目标点帧间步长 p50 4.76 / 3.31 px（17:25 4.21）。
+
+### 上次：fp16+Graph 接入主链路（默认关，`LIE_YOLO_GRAPH=1` 开）——整帧 32.2 → 23.6 ms，精度与 D-039 同构（D-040）
 - 新 `tracker/yolo_graph.py`；改 `tracker/yolo_tracker.py`（`YoloConfig.graph`、缓存键带精度档、`detect` 两条实现、`_rebuild_fp32`、`inference_status`）、`tracker/yolo_motion_tracker.py`、`tools/local_model.py`、`tools/runtime_identity.py`、两个离线工具加 `--graph`。**默认行为（fp32 `predict`）一行未改。**
 - **开关只有两态**：fp32 / fp16+Graph。`LIE_YOLO_GRAPH=1` 开；`LIE_YOLO_HALF=1` 自动升级成组合（单独半精度是负优化，D-038）；`LIE_YOLO_GRAPH=0` 强制 fp32。**代码里已没有「fp16 eager」这一档。**
 - **为什么不能替换 `forward`**：`BasePredictor.setup_model` 每帧 `deepcopy(model)`，图绑定的权重指针跨帧就是悬空的。组合路径自己复刻 `predict` 的 letterbox + NMS（D-038 验过 fp32 0.0001 px）。
