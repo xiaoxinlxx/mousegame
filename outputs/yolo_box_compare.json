@@ -1,0 +1,45 @@
+{
+  "frames_compared": 320,
+  "boxes_per_frame_mean": 15.45,
+  "count_mismatch_frames": 0,
+  "count_mismatch_examples": [],
+  "matched": 4944,
+  "unmatched_a": 1,
+  "unmatched_b": 1,
+  "center_delta": {
+    "n": 4944,
+    "mean": 0.12,
+    "p50": 0.092,
+    "p90": 0.245,
+    "max": 2.507
+  },
+  "per_frame_max": {
+    "n": 320,
+    "mean": 0.372,
+    "p50": 0.335,
+    "p90": 0.478,
+    "max": 2.507
+  },
+  "decomposition": {
+    "systematic_px": 0.001,
+    "random_px": 0.165,
+    "rms_px": 0.165,
+    "mean_dx": -0.0,
+    "mean_dy": -0.001
+  },
+  "scale_fit_x": {
+    "slope": 6e-06,
+    "intercept": -0.0025,
+    "r": 0.01
+  },
+  "scale_fit_y": {
+    "slope": -1e-06,
+    "intercept": -0.001,
+    "r": -0.003
+  },
+  "meta": {
+    "a": "fp32",
+    "b": "fp16",
+    "imgsz": 768
+  }
+}

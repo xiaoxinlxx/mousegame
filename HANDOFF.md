@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-11-30（D-038）
+最后更新：2026-11-30（D-039）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +19,17 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-11-30，D-038）：CUDA Graph 测完了，结论是「单独上不值得」。**
+- **本轮（2026-11-30，D-039）：fp16 的「1 px」验完了——典型只有 0.09 px，可以上「fp16+Graph」，但要按开关上。**
+  - 新工具 `tools/compare_yolo_precision.py`（`run` / `compare` / `survey` / `compare-survey`），**没动主链路**。跑法：
+    `run --json a.json`、`run --half --json b.json`、`compare a.json b.json`、`survey --count 320`、`compare-survey`。
+    **必须两个独立进程**：`predict(half=True)` 会改模型内部状态，同进程连着跑会让「fp32 参照」失真。
+  - **确定性基线先立住**：同配置 fp32 跑两遍，框中心 / 目标点 / 诱饵 offset 全 **0.000**。整链逐位确定。
+  - **真实视频整链**（`cycle_00065.avi` 132 帧）：框中心 Δ p50 **0.089** / p90 0.241 / max 1.134；真身选中 **0 分歧**；`ratios` argmax **0/132**；**目标点 p50 0.000 / p90 0.000 / max 0.273 px**。
+  - **真实帧普查**（`分类/photo1` 抽样 320 帧 / 4944 框对）：**框数 320/320 全同**；系统偏移 0.001 px、尺度误差 0.006‰ → 纯随机 0.165 px。叠加到 2.69 px 预算只 **+0.2%**。
+  - **D-038 的 0.9963 px 是最坏情况**，不是典型值——它对应「每帧最大框 Δ」的尾巴（本轮 p90 0.478、极值 2.51）。
+  - **身份层还差一步**：素材只到倒计时，`MotionDecoder`/`MotionRanker` 从未 step。诱饵星座重放的分歧（末帧 22 px）用「fp32 框随手抖 0.1 px」对照**同样出现**，所以不是 fp16 的锅，但也没验到身份判别。**实机首局要对比 `identity_diagnostics`。**
+  - **接手第一步**：要么实装 `LIE_YOLO_GRAPH`（配合已有的 `LIE_YOLO_HALF`），要么先要一局实机 A/B。实装时注意图绑定输入形状（`rect=True` 最小矩形，750×500→512×768、646×432→544×768），换 arena 要重捕（12–14 ms）。
+- **上一轮（2026-11-30，D-038）：CUDA Graph 测完了，结论是「单独上不值得」。**
   - 新脚本 `tools/bench_yolo_cudagraph.py`（三条路径 × 四层口径，**没动主链路**）。跑法：`python tools/bench_yolo_cudagraph.py --frames 40 --load --half --json out.json`。
   - **fp32 只省 0.5–0.9 ms**：eager 的 CPU launch 9.11 ≈ GPU 10.55，完全重叠，没有空隙可省。**「8.3 ms dispatch 地板」在 512×768 下不存在。**
   - **fp16 省 6.5–7.0 ms**：fp16 的 kernel 数 594 vs 361（+65%，多出 NCHW↔NHWC 与 Half 版 batchnorm），launch 13.34 **反超** GPU 5.64 → CPU 成瓶颈，图把 launch 压到 0.46。
