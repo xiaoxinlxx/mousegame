@@ -219,13 +219,16 @@ class CudaGraphForward:
         dtype = x.dtype
         if self._runner is not None and shape == self._shape and dtype == self._dtype:
             return self._replay(x)
-        if self._runner is not None:
-            # 换 arena：旧图绑的是旧形状，必须释放后重捕
-            self._release()
         if not self._policy.offer(shape, dtype):
+            # 只出现一次的异形**不能**拆掉已绑定的图：`local_model` 的 96×96 校验探针
+            # 就是这种「路过」的形状。以前无条件释放，等于把预热捕好的图白扔，
+            # 真实形状还得重新攒 2 帧（第二帧又要 50 ms 构图）。
             if self._policy.exhausted:
                 self._disarm(f"捕图次数超过预算（形状反复变化），bound={self._shape}")
             return self._eager(x)
+        if self._runner is not None:
+            # 确认要改绑了才释放旧图（换 arena）
+            self._release()
         try:
             started = time.perf_counter()
             runner = self._backend.capture(shape, dtype)

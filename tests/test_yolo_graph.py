@@ -9,6 +9,8 @@ import os
 import unittest
 from unittest import mock
 
+import numpy as np
+
 from tracker.yolo_graph import (MODE_COMBO, MODE_OFF, CudaGraphForward, GraphPolicy,
                                parse_flag, resolve_mode)
 
@@ -167,6 +169,28 @@ class CudaGraphForwardTest(unittest.TestCase):
         self.assertEqual(graph.bound_shape, (512, 768))
         self.assertEqual(graph.captures, 2)
 
+    def test_single_visit_shape_keeps_existing_graph(self):
+        """D-042：`local_model` 的 96×96 校验探针只出现一次，不能拆掉已绑定的图。
+
+        旧行为是「只要形状对不上就 release」，于是预热/已捕获的图被探针白扔，
+        真实形状还得重新攒 2 帧（第二帧再花 50 ms 构图）。
+        """
+        _, backend, graph, _ = self._make()
+        for _ in range(2):
+            graph(FakeTensor((1, 3, 544, 768)))
+        self.assertEqual(graph.captures, 1)
+
+        probe = graph(FakeTensor((1, 3, 96, 96)))   # 单次异形：eager，但不拆图
+        self.assertEqual(probe[0], "eager-out")
+        self.assertEqual(graph.bound_shape, (544, 768))
+        self.assertEqual(graph.captures, 1)
+        self.assertTrue(graph.armed)
+
+        again = graph(FakeTensor((1, 3, 544, 768)))  # 真实帧直接 replay，不用重捕
+        self.assertEqual(again[0], "graph-out")
+        self.assertEqual(graph.captures, 1)
+        self.assertEqual(len(backend.captured), 1)
+
     def test_capture_failure_falls_back_once(self):
         net, backend, graph, failures = self._make(fail_capture=True)
         out = graph(FakeTensor((1, 3, 544, 768)))
@@ -227,6 +251,62 @@ class CudaGraphForwardTest(unittest.TestCase):
         self.assertEqual(status["mode"], "fp32-eager(fallback)")
         self.assertFalse(status["armed"])
         self.assertIsNotNone(status["error"])
+
+
+# ------------------------------------------------------------------ 启动期预热
+
+class WarmGraphTest(unittest.TestCase):
+    """D-042：组合路径的一次性开销必须在构造期吃掉，不能落在开局第一帧。
+
+    实机证据：20:55 局首帧 yolo **2822 ms**、21:02 局 **1607 ms**，同机 fp32 对照只有
+    45 ms。首帧慢的代价是跟踪器出结果时游戏已跨阶段——20:55 那局直接锁在石盘中心
+    (320.2, 220.2) 不动，后 409 帧全是 ACQUIRE/LOST。
+    """
+
+    def _bare(self):
+        """绕过 `__init__`（不加载权重），只测预热这段逻辑。"""
+        from tracker.yolo_tracker import YoloShapeDetector
+
+        det = object.__new__(YoloShapeDetector)
+        det._graph = object()
+        det._pending_fp32 = False
+        det.warm_error = ""
+        det.warmup_ms = 0.0
+        return det
+
+    def test_runs_three_passes_and_records_cost(self):
+        det = self._bare()
+        seen = []
+
+        def fake_detect(image):
+            seen.append(tuple(image.shape))
+            return np.zeros((0, 5), np.float32)
+
+        det._detect_graph = fake_detect
+        det._warm_graph()
+
+        # 3 次：首次 eager（1.6 s）→ 捕图（50 ms）→ replay，正好覆盖整条链
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(seen[0], (432, 646, 3))
+        self.assertGreater(det.warmup_ms, 0.0)
+        self.assertEqual(det.warm_error, "")
+
+    def test_warmup_failure_rebuilds_fp32_immediately(self):
+        det = self._bare()
+        rebuilt = []
+
+        def boom(image):
+            det._graph = None            # `_note_graph_failure` 的效果
+            det._pending_fp32 = True
+            raise RuntimeError("capture boom")
+
+        det._detect_graph = boom
+        det._rebuild_fp32 = lambda: rebuilt.append(1)
+        det._warm_graph()
+
+        self.assertEqual(rebuilt, [1], "预热判死要在构造期重建 fp32，别留到第一帧")
+        self.assertFalse(det._pending_fp32, "已重建过，不能下一帧再触发一次")
+        self.assertGreater(det.warmup_ms, 0.0)
 
 
 class YoloConfigEnvTest(unittest.TestCase):

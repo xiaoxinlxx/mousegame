@@ -201,12 +201,16 @@ class YoloShapeDetector:
         self.model = self._load_model(weights, device, self.half)
         self.inference_mode = MODE_COMBO if self.half else MODE_OFF
         self.graph_error = ""
+        self.warm_error = ""
+        self.warmup_ms = 0.0
         self._graph: CudaGraphForward | None = None
         self._lb: LetterBoxer | None = None
         self._pending_fp32 = False
         self._fp32_retries = 0
         if self.half:
             self._install_graph()
+            if self._graph is not None:
+                self._warm_graph()
         elif wanted:
             self.graph_error = "CUDA Graph 需要 cuda 设备，已按 fp32 运行"
 
@@ -258,6 +262,33 @@ class YoloShapeDetector:
         self._graph = None
         self._pending_fp32 = True
 
+    def _warm_graph(self) -> None:
+        """把组合路径的一次性开销前移到启动期（D-042）。
+
+        离线实测的原始时序（同一进程、646×432）：构造 5457 ms → **首帧 1590 ms** →
+        第二帧 59.5 ms（捕图 51.8）→ 9.2 ms → 7.6 ms。首帧那 1.6 s 是**原实例上的首次
+        fp16 forward**：`_load_model` 里的 `predict` 预热跑在 deepcopy 出来的实例上，
+        覆盖不到组合路径。实机叠上游戏占 GPU 后是 **1.6–2.8 s**（21:02 局 1607、
+        20:55 局 2822，fp32 对照只有 45 ms）。
+
+        这笔开销落在开局第一帧的后果是灾难性的：跟踪器出结果时游戏已跨过阶段，
+        20:55 那局就锁在石盘中心 (320.2, 220.2) 不动、后 409 帧全是 ACQUIRE/LOST。
+        预热跑 3 次（首次 eager → 捕图 → replay），走完整条 letterbox+NMS 链路。
+        """
+        started = time.perf_counter()
+        dummy = np.zeros((432, 646, 3), np.uint8)  # 实机最常见 ROI，letterbox 后 544×768
+        try:
+            for _ in range(3):
+                self._detect_graph(dummy)
+        except Exception as exc:  # pragma: no cover - `_detect_graph` 自己已兜底
+            self.warm_error = f"预热失败: {type(exc).__name__}: {exc}"
+        self.warmup_ms = (time.perf_counter() - started) * 1000.0
+        if self._graph is None and self._pending_fp32:
+            # 预热阶段就判死（构图/ replay 异常）：构造期直接重建 fp32，
+            # 别把 220 ms 的重建留到开局第一帧。
+            self._pending_fp32 = False
+            self._rebuild_fp32()
+
     def _rebuild_fp32(self) -> None:
         try:
             model = self._load_model(self.weights, self.device, half=False)
@@ -281,7 +312,8 @@ class YoloShapeDetector:
             "mode": MODE_COMBO if self._graph is not None else MODE_OFF,
             "half": bool(self.half),
             "graph": self._graph.status() if self._graph is not None else None,
-            "error": self.graph_error or None,
+            "warmup_ms": round(float(self.warmup_ms), 1),
+            "error": self.graph_error or self.warm_error or None,
         }
 
     def detect(self, image: np.ndarray) -> np.ndarray:
