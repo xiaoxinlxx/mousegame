@@ -1369,6 +1369,34 @@ HTML_PAGE = """<!DOCTYPE html>
                     <input type="range" id="inp-mouse-motion-speed" min="0.5" max="2.0" step="0.1" value="1.0"
                            style="width: 100%;" oninput="updateMouseMotionSpeedLabel()" onchange="saveSettings()">
                 </div>
+                <div id="row-mouse-output-hz" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-mouse-output-hz">输出节拍：<span id="mouse-output-hz-value">250 Hz</span>
+                        <span class="switch-desc">每秒向系统发多少次位移。真人 250 Hz 录制的中位空档 4.1 ms，120 Hz 的 8.3 ms 是结构性区别；想看 A/B 就拉回 120</span></label>
+                    <input type="range" id="inp-mouse-output-hz" min="60" max="250" step="10" value="250"
+                           style="width: 100%;" oninput="updateOutputHzLabel()" onchange="saveSettings()">
+                </div>
+                <div class="switch-row" style="margin-left: 30px;">
+                    <div class="switch-label">
+                        <label for="chk-mouse-pause">停—动节奏</label>
+                        <span class="switch-desc">模拟人手「走一段停一下」：按泊松到达冻结输出（默认 0.4 次/秒 × 60 ms ≈ 7–9% 静止）。真人签名为 1.5 次/秒 × 80 ms；关闭 = 旧版连续伺服</span>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="chk-mouse-pause" checked onchange="updateMouseMotionControls(); saveSettings()">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div id="row-mouse-pause-rate" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-mouse-pause-rate">停顿频率：<span id="mouse-pause-rate-value">0.4 次/秒</span>
+                        <span class="switch-desc">真人 1.5 次/秒。调高更像人，但离线代价是跟随误差 p50 +2.2 px / p90 +7.6 px</span></label>
+                    <input type="range" id="inp-mouse-pause-rate" min="0" max="2" step="0.1" value="0.4"
+                           style="width: 100%;" oninput="updatePauseRateLabel()" onchange="saveSettings()">
+                </div>
+                <div id="row-mouse-pause-ms" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-mouse-pause-ms">停顿时长中位：<span id="mouse-pause-ms-value">60 ms</span>
+                        <span class="switch-desc">对数正态分布，实际 40–500 ms 之间（真人中位 80 ms、p90 205 ms）；落后超过 25 px 时不触发</span></label>
+                    <input type="range" id="inp-mouse-pause-ms" min="40" max="200" step="10" value="60"
+                           style="width: 100%;" oninput="updatePauseMsLabel()" onchange="saveSettings()">
+                </div>
                 <div class="switch-row" style="margin-left: 30px;">
                     <div class="switch-label">
                         <label for="chk-mouse-feedforward">速度前馈</label>
@@ -1593,6 +1621,22 @@ HTML_PAGE = """<!DOCTYPE html>
             document.getElementById('mouse-abcurves-catchup-value').textContent = Number(slider.value).toFixed(1);
         }
 
+        function updateOutputHzLabel() {
+            const value = Number(document.getElementById('inp-mouse-output-hz').value) || 120;
+            document.getElementById('mouse-output-hz-value').textContent = `${value} Hz`;
+        }
+
+        function updatePauseRateLabel() {
+            const value = Number(document.getElementById('inp-mouse-pause-rate').value) || 0;
+            document.getElementById('mouse-pause-rate-value').textContent =
+                value === 0 ? '关闭' : `${value.toFixed(1)} 次/秒`;
+        }
+
+        function updatePauseMsLabel() {
+            const value = Number(document.getElementById('inp-mouse-pause-ms').value) || 0;
+            document.getElementById('mouse-pause-ms-value').textContent = `${value} ms`;
+        }
+
         function updateMouseMotionControls() {
             const enabled = document.getElementById('chk-mouse-humanized').checked;
             const backendRow = document.getElementById('row-mouse-motion-backend');
@@ -1629,7 +1673,19 @@ HTML_PAGE = """<!DOCTYPE html>
                 document.getElementById('inp-mouse-bezier-profile').disabled = !settleVisible;
                 profileRow.style.display = settleVisible ? '' : 'none';
             }
-            for (const row of [backendRow, speedRow]) {
+            // 输出节拍与停顿节奏对所有后端都生效（它们是输出层，不是轨迹层）。
+            const outputRow = document.getElementById('row-mouse-output-hz');
+            document.getElementById('inp-mouse-output-hz').disabled = !enabled;
+            if (outputRow) outputRow.style.display = enabled ? '' : 'none';
+            const pauseOn = enabled && document.getElementById('chk-mouse-pause').checked;
+            document.getElementById('chk-mouse-pause').disabled = !enabled;
+            document.getElementById('inp-mouse-pause-rate').disabled = !pauseOn;
+            document.getElementById('inp-mouse-pause-ms').disabled = !pauseOn;
+            const pauseRateRow = document.getElementById('row-mouse-pause-rate');
+            const pauseMsRow = document.getElementById('row-mouse-pause-ms');
+            if (pauseRateRow) pauseRateRow.style.display = pauseOn ? '' : 'none';
+            if (pauseMsRow) pauseMsRow.style.display = pauseOn ? '' : 'none';
+            for (const row of [backendRow, speedRow, outputRow]) {
                 row.style.opacity = enabled ? '1' : '0.45';
                 row.setAttribute('aria-disabled', String(!enabled));
             }
@@ -1667,7 +1723,11 @@ HTML_PAGE = """<!DOCTYPE html>
                 elem.textContent = `实验模式失败，已回退阻尼：${runtime.error}`;
             } else {
                 elem.style.color = 'var(--text-secondary)';
-                elem.textContent = `选择：${labels[runtime.selected] || runtime.selected}；执行：${labels[runtime.active] || runtime.active}`;
+                const hz = runtime.output_hz ? `；节拍 ${runtime.output_hz} Hz` : '';
+                const pause = runtime.pause_enabled
+                    ? `；停顿 ${runtime.pause_count || 0} 次 / ${Number(runtime.pause_seconds || 0).toFixed(1)} s`
+                    : '；停顿关闭';
+                elem.textContent = `选择：${labels[runtime.selected] || runtime.selected}；执行：${labels[runtime.active] || runtime.active}${hz}${pause}`;
             }
         }
 
@@ -1687,6 +1747,16 @@ HTML_PAGE = """<!DOCTYPE html>
                 const motionSpeed = Number(data.mouse_motion_speed);
                 document.getElementById('inp-mouse-motion-speed').value = Number.isFinite(motionSpeed) ? Math.max(0.5, Math.min(2.0, motionSpeed)) : 1.0;
                 updateMouseMotionSpeedLabel();
+                const outputHz = Number(data.mouse_output_hz);
+                document.getElementById('inp-mouse-output-hz').value = Number.isFinite(outputHz) ? Math.max(60, Math.min(250, outputHz)) : 250;
+                updateOutputHzLabel();
+                document.getElementById('chk-mouse-pause').checked = (data.mouse_pause_enabled !== false);
+                const pauseRate = Number(data.mouse_pause_rate_hz);
+                document.getElementById('inp-mouse-pause-rate').value = Number.isFinite(pauseRate) ? Math.max(0, Math.min(2, pauseRate)) : 0.4;
+                updatePauseRateLabel();
+                const pauseMs = Number(data.mouse_pause_ms);
+                document.getElementById('inp-mouse-pause-ms').value = Number.isFinite(pauseMs) ? Math.max(40, Math.min(200, pauseMs)) : 60;
+                updatePauseMsLabel();
                 document.getElementById('chk-mouse-feedforward').checked = (data.mouse_feedforward_enabled !== false);
                 const ffLead = Number(data.mouse_feedforward_lead_ms);
                 document.getElementById('inp-mouse-feedforward-lead').value = Number.isFinite(ffLead) ? Math.max(0, Math.min(150, ffLead)) : 60;
@@ -1728,6 +1798,10 @@ HTML_PAGE = """<!DOCTYPE html>
                 mouse_humanized_enabled: document.getElementById('chk-mouse-humanized').checked,
                 mouse_motion_backend: document.getElementById('sel-mouse-motion-backend').value,
                 mouse_motion_speed: Math.max(0.5, Math.min(2.0, Number(document.getElementById('inp-mouse-motion-speed').value) || 1.0)),
+                mouse_output_hz: Math.max(60, Math.min(250, Number(document.getElementById('inp-mouse-output-hz').value) || 250)),
+                mouse_pause_enabled: document.getElementById('chk-mouse-pause').checked,
+                mouse_pause_rate_hz: Math.max(0, Math.min(2, Number(document.getElementById('inp-mouse-pause-rate').value) || 0)),
+                mouse_pause_ms: Math.max(40, Math.min(200, Number(document.getElementById('inp-mouse-pause-ms').value) || 60)),
                 mouse_feedforward_enabled: document.getElementById('chk-mouse-feedforward').checked,
                 mouse_feedforward_lead_ms: Math.max(0, Math.min(150, Number(document.getElementById('inp-mouse-feedforward-lead').value) || 0)),
                 mouse_bezier_settle_px: Math.max(0, Math.min(8, Number(document.getElementById('inp-mouse-bezier-settle').value) || 0)),

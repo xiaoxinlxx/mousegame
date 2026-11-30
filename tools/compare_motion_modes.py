@@ -129,7 +129,7 @@ def replay_backend(backend: str, times: list[float], targets: list[tuple[float, 
                    feedforward: bool = True, feedforward_lead_s: float = 0.060,
                    coast_s: float = 0.08, error_tier: bool = False,
                    profile: dict | None = None, arc_resample_s: float | None = None,
-                   pause_model=None):
+                   pause_model=None, tick_hz: float = TICK_HZ):
     """按真实工作线程语义重放一种后端，返回逐 tick (t, cursor或None, target或None)。
 
     阶段 C/D 语义与 MouseFollower 保持一致：
@@ -140,6 +140,9 @@ def replay_backend(backend: str, times: list[float], targets: list[tuple[float, 
     `pause_model(t, cursor) -> bool` 返回 True 时本 tick **冻结输出**（游标停在原地，
     目标继续走，误差自然累积，恢复后自行追上）——用来模拟人手「走一段停一下」的
     节奏（D-034）；默认 None 即现行连续伺服行为。
+
+    `tick_hz` 是工作线程的输出节拍（默认 120，与实机历史行为一致）。D-035 把实机
+    提到 250 Hz 后，离线验证「同一目标、同一后端、只改节拍」的影响就靠这个参数。
     """
     rng = random.Random(SEED)
     abc_cache: dict = {}
@@ -148,7 +151,8 @@ def replay_backend(backend: str, times: list[float], targets: list[tuple[float, 
     ticks_t: list[float] = []
     ticks_cursor: list[tuple[float, float] | None] = []
     ticks_target: list[tuple[float, float] | None] = []
-    total_ticks = int(round((times[-1] - times[0]) * TICK_HZ)) + 1 if len(times) > 1 else 0
+    dt_tick = 1.0 / max(1.0, float(tick_hz))
+    total_ticks = int(round((times[-1] - times[0]) / dt_tick)) + 1 if len(times) > 1 else 0
     frame_idx = 0
     prev_vel_point = None
     prev_vel_t = 0.0
@@ -156,7 +160,7 @@ def replay_backend(backend: str, times: list[float], targets: list[tuple[float, 
     last_submit_t = times[0] if times else 0.0
     last_raw = None
     for k in range(total_ticks):
-        t = times[0] + k * DT
+        t = times[0] + k * dt_tick
         while frame_idx + 1 < len(times) and times[frame_idx + 1] <= t + 1e-9:
             frame_idx += 1
         raw = targets[frame_idx]
@@ -199,7 +203,7 @@ def replay_backend(backend: str, times: list[float], targets: list[tuple[float, 
             if hasattr(motion, "set_target_velocity"):
                 motion.set_target_velocity(*target_vel)
             motion.set_target(target)
-            motion.step(DT, speed)
+            motion.step(dt_tick, speed)
             cursor = (int(round(motion.x)), int(round(motion.y)))
         ticks_t.append(t)
         ticks_cursor.append(cursor if target is not None else None)

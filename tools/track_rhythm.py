@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import random
 import sys
 from pathlib import Path
 
@@ -225,45 +224,9 @@ def resample_targets(t: np.ndarray, P: np.ndarray, hz: float) -> tuple[list[floa
     return [float(g) for g in grid], targets
 
 
-class PauseSchedule:
-    """按实测节奏生成「完全停住」的时刻表（D-034）。
-
-    实测（3 局、两局 250 Hz）：到达间隔近似泊松——中位 466 ms、均值 667 ms
-    （λ≈1.5/s，指数分布的中位正是 0.69×均值，对上了）；单次时长 lognormal，
-    中位 80 ms、p90 205 ms（σ≈0.73），最长 448 ms。所以两个参数就够：
-    λ 与 (中位时长, σ)，不要再去拟合更复杂的模型。
-    """
-
-    def __init__(self, rate_hz: float = 1.5, p50_s: float = 0.080, sigma: float = 0.73,
-                 lo_s: float = 0.05, hi_s: float = 0.50, seed: int = 2026):
-        self.rate = float(rate_hz)
-        self.p50 = float(p50_s)
-        self.sigma = float(sigma)
-        self.lo, self.hi = float(lo_s), float(hi_s)
-        self.rng = random.Random(seed)
-        self._next_on = None
-        self._until = 0.0
-        self.count = 0
-        self.total_s = 0.0
-        self.intervals: list[tuple[float, float]] = []
-
-    def __call__(self, t: float, cursor) -> bool:
-        if self._next_on is None:
-            self._next_on = t + self.rng.expovariate(self.rate)
-            return False
-        # 顺序很关键：先判「正在停」，否则刚触发的那次会立刻被 _next_on 判否，
-        # 冻结只维持一个 tick（D-034 的实测 bug：计划 21 次 × 100 ms，实际只剩 8 ms）
-        if t < self._until:
-            return True
-        if t < self._next_on:
-            return False
-        dur = min(self.hi, max(self.lo, self.rng.lognormvariate(math.log(self.p50), self.sigma)))
-        self._until = t + dur
-        self._next_on = self._until + self.rng.expovariate(self.rate)
-        self.count += 1
-        self.total_s += dur
-        self.intervals.append((t, self._until))
-        return True
+# D-035：规范实现搬到 tools/pause_schedule.py（无 numpy 依赖，在线链路要 import 它）。
+# 这里只做转出口，保证离线工具与实机用同一份调度器；历史行为一字未改。
+from tools.pause_schedule import PauseSchedule  # noqa: E402,F401
 
 
 def upsample_stream(t: np.ndarray, P: np.ndarray, hz: float) -> tuple[np.ndarray, np.ndarray]:
@@ -296,11 +259,13 @@ def simulate(t: np.ndarray, P: np.ndarray, *, backend: str = "bezier", profile: 
              target_hz: float = 15.0, speed: float = LIVE_SPEED,
              arc_resample_s: float | None = 0.40, start_offset=(200.0, 120.0),
              pause: dict | None = None, out_hz: float | None = None,
-             collect: bool = False) -> dict:
+             tick_hz: float = 120.0, collect: bool = False) -> dict:
     """把真人轨迹当目标喂给后端，返回模拟出的游标事件流 + 跟随误差。
 
     `pause` 给定时按 PauseSchedule 冻结输出；`out_hz` 给定时把输出重采样到该频率。
     两个都是可选的「拟人化补丁」，默认关闭 = 现行实机行为。
+    `tick_hz` 是工作线程节拍（实机 D-035 起为 250）；`out_hz` 才是「输出层插值」，
+    两者不是一回事：前者让控制律每 4 ms 算一次，后者只把 8.3 ms 的阶梯拉直。
     """
     from tools.compare_motion_modes import replay_backend
 
@@ -312,7 +277,7 @@ def simulate(t: np.ndarray, P: np.ndarray, *, backend: str = "bezier", profile: 
     tt, tc, tg = replay_backend(backend, times, targets, start, speed,
                                 feedforward=True, feedforward_lead_s=0.060, coast_s=0.10,
                                 profile=profile, arc_resample_s=arc_resample_s,
-                                pause_model=plan)
+                                pause_model=plan, tick_hz=tick_hz)
     tt_all = np.asarray(tt, float)
     pts_all = np.array([[math.nan, math.nan] if c is None else c for c in tc], float)
     ok = ~np.isnan(pts_all[:, 0])

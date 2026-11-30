@@ -937,3 +937,46 @@ D-029/D-030 里引用日志游标曲率的判断都要打折重读。
 - `tools/compare_motion_modes.py`：`replay_backend(pause_model=...)` 可选钩子，默认 `None` = 原语义不变。
 - 新 `tests/test_track_rhythm.py` 11 项；回归 **168 项全绿**。
 - 产物：`outputs/human/trace_3sessions.json`、`outputs/human/rhythm_fix.json`。
+
+## D-035：250 Hz 输出节拍 + 保守档「停—动节奏」正式上线（均可一键关闭）
+
+**结论**：D-034 里离线验证的两个节奏补丁都进了在线链路。**输出节拍 120 → 250 Hz** 默认开启（离线零代价，实机把事件空档 p50 从 8.33 ms 拉到 4.00 ms）；**停—动节奏**默认开启但取**保守档 0.4 次/秒 × 60 ms**（离线 ≈7–9% 静止，跟随误差 p50 +0.3–0.8 px），而不是实测的 1.5 次/秒 × 80 ms（离线 +2.2 px / p90 +7.6 px）。两个开关都在网页端设置面板，回退是一键：`mouse_output_hz=120`、`mouse_pause_enabled=false`。
+
+### 一、为什么是 250 Hz
+- 真人 250 Hz 录制的中位空档 **4.06 ms**；120 Hz tick 直发的下界是 8.33 ms。这不是调参问题，是节拍问题——D-034 的 `upsample_stream` 只是把阶梯拉直，真正的解法是让控制律每 4 ms 算一次。
+- 选择「提高 tick 频率」而不是「在输出层线性插值」：插值要在 tick 内切两段睡，最后那一笔会晚到 tick 末尾（平均 +4 ms 延迟），而离线对照只比了 tick 时刻的误差，看不见这 4 ms。提频没有这个代价。
+- 关键坑：Windows 的 `wait/sleep` 默认粒度 15.6 ms，`wait(0.004)` 会被凑成 ~16 ms（比 120 Hz 还慢）。节拍 < 7.5 ms 时调 `winmm.timeBeginPeriod(1)`，回到 ≥7.5 ms 时 `timeEndPeriod` 交还。实测：假游标下 120 档 119.5 tick/s、250 档 **250.0 tick/s**。
+- 节拍用**绝对截止时间**推进（`_pace`），不是每轮 `sleep(1/hz)`：目标提交的 `notify_all` 会提前唤醒 wait，按固定时长睡会让实际节拍漂到提交频率（约 15–30 Hz）且间隔不均。早醒后继续等满剩余时间；卡顿超一个周期则重新对齐，不补发（补发等于瞬间甩过去）。
+
+### 二、离线代价（同一目标、同一后端，只改节拍）
+`rec_20261130_123227` 的 20 s 段，目标降到 15 Hz 取整，bezier + 画像：
+
+| 配置 | 事件/s | 空档 p50 | 停/秒 | 静止% | 反向% | 曲率 | 误差 p50/p90 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 120 Hz（旧） | 111.3 | 8.33 | 0.25 | 2.4 | 7.95 | 85 | 9.8 / 26.6 |
+| 250 Hz | 196.5 | **4.00** | 0.28 | 2.6 | 8.11 | 81 | 10.3 / 27.0 |
+| 250 Hz ＋ P0.4/60 | 189.8 | 4.00 | 0.72 | 7.1 | 7.75 | 80 | 10.6 / 29.6 |
+| 250 Hz ＋ P1.5/80（人类签名） | 176.6 | 4.00 | 1.55 | 17.5 | 7.33 | 80 | 12.0 / 34.2 |
+
+- 提频本身：误差 p50 +0.5 px、p90 +0.4 px（噪声量级），事件率 111 → 196，曲率略降。
+- 停顿的代价是**单调**的：0.3/60 → 0.4/60 → 0.6/60 → 1.5/80，静止 6.0/7.1/8.7/17.5%，误差 p50 +0.3/+0.3/+1.3/+2.2。
+- 另一局 `123509` 复核同向：250 Hz 误差 9.5/24.0、P0.4/60 → 静止 9.0%、误差 10.3/25.5。
+
+### 三、默认档位的选择理由
+- 需求是「实机 A/B 用」，所以开关默认打开才能直接对比；但直接上 1.5/80 会让 17% 的时间完全不动，测谎局里目标一直在走，这 17% 就是纯欠账。**先上 0.4/60**（≈7–9% 静止，接近真人 16% 的一半），要贴签名再拉滑块。
+- 加了**硬守卫**：误差 > `mouse_pause_max_err_px`（默认 25 px）时**不触发停顿**。追都追不上还故意停手，不是拟人，是放弃跟随。真人也是先追上去再停。
+- `PauseSchedule` 从 `tools/track_rhythm.py` 抽到 `tools/pause_schedule.py`（无 numpy 依赖），`track_rhythm` 只做转出口；测试锁死两者是同一个类，避免离线调参与在线行为分叉。
+
+### 四、实装范围
+- `tools/pause_schedule.py`（新）：`PauseSchedule` + `reset()` + `is_frozen()`；`seed=None` 时每局重新抽样。
+- `tools/input_controller.py`：`set_timer_resolution()`、`_output_hz/_output_period()`、`_pause_settings/_pause_gate/_reset_pause/_pause_snapshot()`、`_pace()`；`_motion_loop` 重写节拍（控制律与后端状态机未改，只改 dt 与输出时刻）；`get_motion_status()` 增加 `output_hz / pause_enabled / pause_count / pause_seconds`。
+- 新配置键：`mouse_output_hz=250`、`mouse_pause_enabled=true`、`mouse_pause_rate_hz=0.4`、`mouse_pause_ms=60`、`mouse_pause_sigma=0.73`、`mouse_pause_max_err_px=25`（已写入 `web_settings.json`）。
+- `tools/web_gui_server.py`：设置面板新增「输出节拍」滑块（60–250）与「停—动节奏」开关 + 停顿频率/时长两个滑块，状态行显示当前节拍与累计停顿次数/秒数。
+- `tools/compare_motion_modes.py`：`replay_backend(tick_hz=...)`（默认 `TICK_HZ=120`，旧调用完全不变）；`tools/track_rhythm.py` 的 `simulate(tick_hz=...)`。
+- 新 `tests/test_output_pacing.py` 8 项（周期映射/夹取/脏值、调度器共用同一类、冻结占比、远落后不停、关闭不停、250 vs 120 相对节拍）；回归 **176 项全绿**；`py_compile` 与 `node --check`（页面 JS）均通过。
+
+### 五、验证方式与风险
+- 实机只需看三件事：① 有没有「一格一格跳」的阶梯感消失、② `stage_ms` 是否变化（不应变，识别线程未改）、③ 停顿是否让**脱靶次数上升**。状态行会显示 `停顿 N 次 / X s`，便于确认节奏真的在跑。
+- 已知风险：`_write_cursor` 每次是 `SetCursorPos` + `mouse_event` 两条 Win32 调用，250 Hz 下每秒 500 次（旧 240 次）；CPU 占用未实机测。若发现卡顿先把 `mouse_output_hz` 降回 120 再查。
+- 停顿的风险是**判负**：静止期间目标继续走，恢复后要追。测谎局若明显变差，第一件事是 `mouse_pause_enabled=false`，而不是调 `max_err`。
+- 未做：实机 A/B（用户待做）；`_write_cursor` 双调用是否可合并成单次 `SetCursorPos`（游戏是否只认 `mouse_event` 待确认）。

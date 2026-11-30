@@ -59,6 +59,22 @@
             document.getElementById('mouse-abcurves-catchup-value').textContent = Number(slider.value).toFixed(1);
         }
 
+        function updateOutputHzLabel() {
+            const value = Number(document.getElementById('inp-mouse-output-hz').value) || 120;
+            document.getElementById('mouse-output-hz-value').textContent = `${value} Hz`;
+        }
+
+        function updatePauseRateLabel() {
+            const value = Number(document.getElementById('inp-mouse-pause-rate').value) || 0;
+            document.getElementById('mouse-pause-rate-value').textContent =
+                value === 0 ? '关闭' : `${value.toFixed(1)} 次/秒`;
+        }
+
+        function updatePauseMsLabel() {
+            const value = Number(document.getElementById('inp-mouse-pause-ms').value) || 0;
+            document.getElementById('mouse-pause-ms-value').textContent = `${value} ms`;
+        }
+
         function updateMouseMotionControls() {
             const enabled = document.getElementById('chk-mouse-humanized').checked;
             const backendRow = document.getElementById('row-mouse-motion-backend');
@@ -90,7 +106,24 @@
             settleRow.style.display = settleVisible ? '' : 'none';
             document.getElementById('inp-mouse-bezier-smooth').disabled = !settleVisible;
             smoothRow.style.display = settleVisible ? '' : 'none';
-            for (const row of [backendRow, speedRow]) {
+            const profileRow = document.getElementById('row-mouse-bezier-profile');
+            if (profileRow) {
+                document.getElementById('inp-mouse-bezier-profile').disabled = !settleVisible;
+                profileRow.style.display = settleVisible ? '' : 'none';
+            }
+            // 输出节拍与停顿节奏对所有后端都生效（它们是输出层，不是轨迹层）。
+            const outputRow = document.getElementById('row-mouse-output-hz');
+            document.getElementById('inp-mouse-output-hz').disabled = !enabled;
+            if (outputRow) outputRow.style.display = enabled ? '' : 'none';
+            const pauseOn = enabled && document.getElementById('chk-mouse-pause').checked;
+            document.getElementById('chk-mouse-pause').disabled = !enabled;
+            document.getElementById('inp-mouse-pause-rate').disabled = !pauseOn;
+            document.getElementById('inp-mouse-pause-ms').disabled = !pauseOn;
+            const pauseRateRow = document.getElementById('row-mouse-pause-rate');
+            const pauseMsRow = document.getElementById('row-mouse-pause-ms');
+            if (pauseRateRow) pauseRateRow.style.display = pauseOn ? '' : 'none';
+            if (pauseMsRow) pauseMsRow.style.display = pauseOn ? '' : 'none';
+            for (const row of [backendRow, speedRow, outputRow]) {
                 row.style.opacity = enabled ? '1' : '0.45';
                 row.setAttribute('aria-disabled', String(!enabled));
             }
@@ -128,7 +161,11 @@
                 elem.textContent = `实验模式失败，已回退阻尼：${runtime.error}`;
             } else {
                 elem.style.color = 'var(--text-secondary)';
-                elem.textContent = `选择：${labels[runtime.selected] || runtime.selected}；执行：${labels[runtime.active] || runtime.active}`;
+                const hz = runtime.output_hz ? `；节拍 ${runtime.output_hz} Hz` : '';
+                const pause = runtime.pause_enabled
+                    ? `；停顿 ${runtime.pause_count || 0} 次 / ${Number(runtime.pause_seconds || 0).toFixed(1)} s`
+                    : '；停顿关闭';
+                elem.textContent = `选择：${labels[runtime.selected] || runtime.selected}；执行：${labels[runtime.active] || runtime.active}${hz}${pause}`;
             }
         }
 
@@ -148,6 +185,16 @@
                 const motionSpeed = Number(data.mouse_motion_speed);
                 document.getElementById('inp-mouse-motion-speed').value = Number.isFinite(motionSpeed) ? Math.max(0.5, Math.min(2.0, motionSpeed)) : 1.0;
                 updateMouseMotionSpeedLabel();
+                const outputHz = Number(data.mouse_output_hz);
+                document.getElementById('inp-mouse-output-hz').value = Number.isFinite(outputHz) ? Math.max(60, Math.min(250, outputHz)) : 250;
+                updateOutputHzLabel();
+                document.getElementById('chk-mouse-pause').checked = (data.mouse_pause_enabled !== false);
+                const pauseRate = Number(data.mouse_pause_rate_hz);
+                document.getElementById('inp-mouse-pause-rate').value = Number.isFinite(pauseRate) ? Math.max(0, Math.min(2, pauseRate)) : 0.4;
+                updatePauseRateLabel();
+                const pauseMs = Number(data.mouse_pause_ms);
+                document.getElementById('inp-mouse-pause-ms').value = Number.isFinite(pauseMs) ? Math.max(40, Math.min(200, pauseMs)) : 60;
+                updatePauseMsLabel();
                 document.getElementById('chk-mouse-feedforward').checked = (data.mouse_feedforward_enabled !== false);
                 const ffLead = Number(data.mouse_feedforward_lead_ms);
                 document.getElementById('inp-mouse-feedforward-lead').value = Number.isFinite(ffLead) ? Math.max(0, Math.min(150, ffLead)) : 60;
@@ -157,6 +204,10 @@
                 const settlePx = Number(data.mouse_bezier_settle_px);
                 document.getElementById('inp-mouse-bezier-settle').value = Number.isFinite(settlePx) ? Math.max(0, Math.min(8, settlePx)) : 3;
                 updateBezierSettleLabel();
+                const profileInput = document.getElementById('inp-mouse-bezier-profile');
+                if (profileInput && document.activeElement !== profileInput) {
+                    profileInput.value = String(data.mouse_bezier_profile ?? '');
+                }
                 updateFeedforwardLeadLabel();
                 const coastMs = Number(data.mouse_target_coast_ms);
                 document.getElementById('inp-mouse-target-coast').value = Number.isFinite(coastMs) ? Math.max(0, Math.min(200, coastMs)) : 80;
@@ -185,10 +236,15 @@
                 mouse_humanized_enabled: document.getElementById('chk-mouse-humanized').checked,
                 mouse_motion_backend: document.getElementById('sel-mouse-motion-backend').value,
                 mouse_motion_speed: Math.max(0.5, Math.min(2.0, Number(document.getElementById('inp-mouse-motion-speed').value) || 1.0)),
+                mouse_output_hz: Math.max(60, Math.min(250, Number(document.getElementById('inp-mouse-output-hz').value) || 250)),
+                mouse_pause_enabled: document.getElementById('chk-mouse-pause').checked,
+                mouse_pause_rate_hz: Math.max(0, Math.min(2, Number(document.getElementById('inp-mouse-pause-rate').value) || 0)),
+                mouse_pause_ms: Math.max(40, Math.min(200, Number(document.getElementById('inp-mouse-pause-ms').value) || 60)),
                 mouse_feedforward_enabled: document.getElementById('chk-mouse-feedforward').checked,
                 mouse_feedforward_lead_ms: Math.max(0, Math.min(150, Number(document.getElementById('inp-mouse-feedforward-lead').value) || 0)),
                 mouse_bezier_settle_px: Math.max(0, Math.min(8, Number(document.getElementById('inp-mouse-bezier-settle').value) || 0)),
                 mouse_target_smooth_ms: Math.max(0, Math.min(120, Number(document.getElementById('inp-mouse-bezier-smooth').value) || 0)),
+                mouse_bezier_profile: String(document.getElementById('inp-mouse-bezier-profile').value || '').trim(),
                 mouse_target_coast_ms: Math.max(0, Math.min(200, Number(document.getElementById('inp-mouse-target-coast').value) || 0)),
                 mouse_abcurves_time_rate: Math.max(0.5, Math.min(8.0, Number(document.getElementById('inp-mouse-abcurves-rate').value) || 2.5)),
                 mouse_abcurves_catchup_gain: Math.max(0, Math.min(20, Number(document.getElementById('inp-mouse-abcurves-catchup').value) || 0)),

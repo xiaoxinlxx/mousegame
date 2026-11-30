@@ -27,6 +27,7 @@ import time
 
 from tools.motion_backends import ABCurvesMotion, BezierMotion
 from tools.motion_telemetry import MotionTelemetry
+from tools.pause_schedule import PauseSchedule
 
 # 设置高 DPI 感知，防止高分屏下坐标虚拟化偏移
 try:
@@ -54,6 +55,35 @@ def ensure_default_desktop() -> None:
 
 
 ensure_default_desktop()
+
+# ---------------------------------------------------------------- 输出节拍
+# D-035：工作线程从 120 Hz 固定节拍提到 250 Hz（≈4 ms 一次位移），对齐真人 250 Hz
+# 录制的中位空档 4.06 ms。Windows 的 wait/sleep 默认只有 15.6 ms 粒度，节拍小于
+# 7.5 ms 时必须把系统定时器精度提到 1 ms，否则 4 ms 的等待会被凑成 16 ms。
+LEGACY_OUTPUT_HZ = 120.0
+DEFAULT_OUTPUT_HZ = 250.0
+MIN_OUTPUT_HZ = 60.0
+MAX_OUTPUT_HZ = 250.0
+_TIMER_RES_MS = 0
+
+
+def set_timer_resolution(ms: int) -> None:
+    """把系统定时器精度设为 ms 毫秒（0 = 交还默认）。重复调用是幂等的。"""
+    global _TIMER_RES_MS
+    ms = max(0, min(15, int(ms)))
+    if ms == _TIMER_RES_MS:
+        return
+    try:
+        winmm = ctypes.windll.winmm
+        if _TIMER_RES_MS > 0:
+            winmm.timeEndPeriod(_TIMER_RES_MS)
+        _TIMER_RES_MS = 0
+        if ms > 0:
+            winmm.timeBeginPeriod(ms)
+            _TIMER_RES_MS = ms
+    except Exception:
+        _TIMER_RES_MS = 0
+
 
 # Win32 Virtual Key 映射表
 VK_MAP = {
@@ -157,6 +187,18 @@ class SettingsManager:
         "mouse_target_smooth_ms": 40.0,
         # 真人画像（human_profile.json 路径）。空 = 不启用；只在 bezier 后端生效。
         "mouse_bezier_profile": "",
+        # 输出节拍（D-035）：250 Hz ≈ 每 4 ms 一次位移，对齐真人 250 Hz 录制；
+        # 120 = 旧行为。降下来可做 A/B（例如 120 看「阶梯感」是否消失）。
+        "mouse_output_hz": 250.0,
+        # 停—动节奏（D-035）：真人连续追踪会「走 ~0.4 s 停 ~80 ms」（λ≈1.5/s、16% 静止）。
+        # 默认取保守档 0.4 次/秒 × 60 ms（离线 ≈7–9% 静止，误差 p50 +0.3 px）；
+        # 要完全贴人类签名把 rate 拉到 1.5、ms 拉到 80（离线误差 p50 +2.2 px、p90 +7.6 px）。
+        "mouse_pause_enabled": True,
+        "mouse_pause_rate_hz": 0.4,
+        "mouse_pause_ms": 60.0,
+        "mouse_pause_sigma": 0.73,
+        # 落后超过该误差时不停：追都追不上还故意停手等于放弃跟随。
+        "mouse_pause_max_err_px": 25.0,
         "motion_session_log_enabled": True,
         "replay_record_enabled": True,
         "replay_hotkey": "Alt+F10",
@@ -404,6 +446,10 @@ class MouseFollower:
         # 画像 JSON 缓存：_create_motion 只在初始化/用户拖动时调用，但仍按
         # (路径, mtime, 大小) 缓存，避免反复解析几十 KB 的 JSON。
         self._profile_cache: tuple[tuple, dict | None] | None = None
+        # D-035：停—动节奏调度器（None = 停用或尚未初始化）。
+        self._pause: PauseSchedule | None = None
+        self._pause_key: tuple | None = None
+        self._pause_t0 = 0.0
         # 阶段 C：目标速度估计（屏幕 px/s）与短时丢失外推状态。
         self.target_velocity: tuple[float, float] = (0.0, 0.0)
         self._target_change_ts = 0.0
@@ -420,6 +466,77 @@ class MouseFollower:
             return max(0.5, min(float(self.settings_manager.get("mouse_motion_speed", 1.0)), 2.0))
         except (TypeError, ValueError):
             return 1.0
+
+    def _output_hz(self) -> float:
+        """工作线程的输出节拍（Hz）。120 = D-034 之前的旧行为。"""
+        try:
+            hz = float(self.settings_manager.get("mouse_output_hz", DEFAULT_OUTPUT_HZ))
+        except (TypeError, ValueError):
+            hz = DEFAULT_OUTPUT_HZ
+        return max(MIN_OUTPUT_HZ, min(MAX_OUTPUT_HZ, hz))
+
+    def _output_period(self) -> float:
+        return 1.0 / self._output_hz()
+
+    def _pause_settings(self) -> tuple[bool, float, float, float, float]:
+        """停—动节奏参数 (启用, 到达率, 时长中位(s), σ, 最大允许误差)。"""
+        try:
+            enabled = bool(self.settings_manager.get("mouse_pause_enabled", False))
+            rate = max(0.0, min(float(self.settings_manager.get("mouse_pause_rate_hz", 0.4)), 3.0))
+            p50 = max(20.0, min(float(self.settings_manager.get("mouse_pause_ms", 60.0)), 300.0)) / 1000.0
+            sigma = max(0.0, min(float(self.settings_manager.get("mouse_pause_sigma", 0.73)), 1.2))
+            max_err = max(0.0, min(float(self.settings_manager.get("mouse_pause_max_err_px", 25.0)), 400.0))
+        except (TypeError, ValueError):
+            return False, 0.4, 0.06, 0.73, 25.0
+        return enabled, rate, p50, sigma, max_err
+
+    def _reset_pause(self) -> None:
+        """丢掉当前停顿时序（新一局 / 目标丢失 / 中断），下次重新抽到达间隔。"""
+        if self._pause is not None:
+            self._pause.reset()
+        self._pause = None
+        self._pause_key = None
+        self._pause_t0 = 0.0
+
+    def _pause_gate(self, now: float, motion) -> bool:
+        """本 tick 是否应冻结输出（真正「手停住」）。
+
+        只在**跟得上**时允许停：误差超过 `mouse_pause_max_err_px` 时不停手，否则就是
+        主动放弃跟随（真人也会先追上去再停）。调度器按绝对时间推进，因此停住期间
+        目标继续走，恢复后由下一次 set_target 依当前位置重建路径自行追上。
+        """
+        enabled, rate, p50, sigma, max_err = self._pause_settings()
+        if not enabled or rate <= 0.0 or motion is None:
+            return False
+        target = getattr(motion, "target", None)
+        if target is None:
+            return False
+        if math.hypot(target[0] - motion.x, target[1] - motion.y) > max_err:
+            return False
+        key = (round(rate, 3), round(p50, 4), round(sigma, 3))
+        if self._pause is None or self._pause_key != key:
+            self._pause = PauseSchedule(rate_hz=rate, p50_s=p50, sigma=sigma, seed=None)
+            self._pause_key = key
+            self._pause_t0 = now
+        return bool(self._pause(now - self._pause_t0, None))
+
+    def _pace(self, deadline: float | None, period: float) -> float:
+        """按绝对截止时间推进节拍，返回下一次的截止时间。
+
+        用绝对时间而不是「每轮 sleep(1/hz)」，是因为目标提交的 `notify_all` 会把
+        wait 提前唤醒：若按固定时长睡，唤醒频繁时实际节拍会漂到 30 Hz 并变得不均。
+        这里早醒后继续等满剩余时间，保证输出间隔稳定；卡顿超过一个周期则重新对齐，
+        不补发欠账（补发等于瞬间甩过去）。
+        """
+        now = time.perf_counter()
+        if deadline is None or deadline < now - period or deadline > now + 4.0 * period:
+            deadline = now + period
+        with self.condition:
+            while True:
+                remain = deadline - time.perf_counter()
+                if remain <= 0.0:
+                    return deadline + period
+                self.condition.wait(timeout=remain)
 
     def _motion_backend(self) -> str:
         selected = str(self.settings_manager.get("mouse_motion_backend", "damped")).strip().lower()
@@ -542,6 +659,18 @@ class MouseFollower:
             "bezier_hold_px": [round(v, 2) for v in self._bezier_hold()],
             "target_smooth_ms": round(self._bezier_target_smooth_s() * 1000.0, 1),
             "bezier_profile": os.path.basename(str(self.settings_manager.get("mouse_bezier_profile", "") or "")),
+            "output_hz": round(self._output_hz(), 1),
+            "pause": self._pause_snapshot(),
+        }
+
+    def _pause_snapshot(self) -> dict:
+        enabled, rate, p50, sigma, max_err = self._pause_settings()
+        return {
+            "enabled": enabled,
+            "rate_hz": round(rate, 3),
+            "p50_ms": round(p50 * 1000.0, 1),
+            "sigma": round(sigma, 3),
+            "max_err_px": round(max_err, 1),
         }
 
     def _create_motion(self, backend: str, actual: tuple[float, float]):
@@ -587,10 +716,18 @@ class MouseFollower:
 
     def get_motion_status(self) -> dict:
         with self.lock:
+            pause = self._pause
+            pause_count = int(getattr(pause, "count", 0) or 0)
+            pause_seconds = float(getattr(pause, "total_s", 0.0) or 0.0)
             return {
                 "selected": str(self.settings_manager.get("mouse_motion_backend", "damped")),
                 "active": self.active_motion_backend,
                 "error": self.last_motion_error,
+                # D-035：实机 A/B 看「停了多少次、共多少秒」，避免只靠手感判断。
+                "output_hz": round(self._output_hz(), 1),
+                "pause_enabled": bool(self._pause_settings()[0]),
+                "pause_count": pause_count,
+                "pause_seconds": round(pause_seconds, 2),
             }
 
     def _record_motion_failure(self, backend: str, exc: Exception) -> None:
@@ -676,12 +813,19 @@ class MouseFollower:
             print(f"[MouseFollower] 首次锁定跟随目标准心: 屏幕物理坐标 ({target[0]}, {target[1]})")
 
     def _motion_loop(self) -> None:
-        """以约 120 Hz 执行轨迹，识别线程只提交目标、不发生 sleep。"""
+        """按输出节拍（默认 250 Hz ≈4 ms）执行轨迹，识别线程只提交目标、不发生 sleep。
+
+        D-035 相对 120 Hz 旧行为只改了**输出层**：
+        - 节拍由 `mouse_output_hz` 决定，控制律公式与后端状态机一字未改（都接受 dt）；
+        - 节拍 < 7.5 ms 时把系统定时器精度提到 1 ms，否则 4 ms 的 wait 会被凑成 16 ms；
+        - 节拍用绝对截止时间推进，避免目标通知的 `notify_all` 把周期打散。
+        """
         ensure_default_desktop()
         motion = None
         backend = "damped"
-        last_tick = time.perf_counter()
+        last_tick: float | None = None
         last_sent: tuple[int, int] | None = None
+        deadline: float | None = None
         while True:
             # 暂停期间识别端可能暂时没有有效目标，工作线程仍需轮询松开/再按恢复。
             if self.interrupted:
@@ -694,11 +838,17 @@ class MouseFollower:
                     self.pending_target = None
                     motion = None
                     last_sent = None
+                    last_tick = None
+                    deadline = None
+                    self._reset_pause()
                     self.condition.wait(timeout=0.2)
                     continue
                 if self.pending_target is None:
                     motion = None
                     last_sent = None
+                    last_tick = None
+                    deadline = None
+                    self._reset_pause()
                     self.condition.wait(timeout=0.2)
                     continue
                 target = self.pending_target
@@ -715,10 +865,14 @@ class MouseFollower:
                             extra_x, extra_y = extra_x * 24.0 / extra_mag, extra_y * 24.0 / extra_mag
                         target = (int(round(target[0] + extra_x)), int(round(target[1] + extra_y)))
 
+            period = self._output_period()
+            # 4 ms 级节拍必须有 1 ms 定时器精度，否则 wait 会被凑到 15.6 ms（比 120 Hz 还慢）。
+            set_timer_resolution(1 if period < 0.0075 else 0)
             if self.check_interrupt():
+                deadline = self._pace(deadline, period)
                 continue
             now = time.perf_counter()
-            dt = now - last_tick
+            dt = period if last_tick is None else (now - last_tick)
             last_tick = now
 
             try:
@@ -732,30 +886,37 @@ class MouseFollower:
                     with self.lock:
                         self.active_motion_backend = backend
                     last_tick = now
-                    dt = 1.0 / 120.0
+                    dt = period
                 elif math.hypot(actual[0] - motion.x, actual[1] - motion.y) > 8.0:
                     # 用户直接拖动鼠标时从真实位置重建轨迹，不把指针拉回旧位置。
                     if hasattr(motion, "rebase"):
                         motion.rebase(actual)
                     else:
                         motion = self._create_motion(backend, actual)
-                    dt = 1.0 / 120.0
+                    dt = period
+
+                # D-035 停—动节奏：真正「手停住」的 tick 不推进、不写游标。目标继续走，
+                # 误差累积，恢复后由下一次 set_target 依当前位置重建路径自行追上。
+                if self._pause_gate(now, motion):
+                    deadline = self._pace(deadline, period)
+                    continue
 
                 if hasattr(motion, "set_target_velocity"):
                     motion.set_target_velocity(self.target_velocity[0], self.target_velocity[1])
                 motion.set_target(target)
                 motion.step(dt, self._motion_speed())
-                if self.check_interrupt():
-                    continue
-                with self.lock:
-                    if not self.is_active or self.interrupted or self.pending_target is None:
-                        continue
-                next_position = (int(round(motion.x)), int(round(motion.y)))
-                if next_position != last_sent:
-                    self._write_cursor(*next_position)
-                    self.telemetry.note_cursor_write(next_position, backend)
-                    self._record_move(target)
-                    last_sent = next_position
+                write_ok = not self.check_interrupt()
+                if write_ok:
+                    with self.lock:
+                        write_ok = bool(self.is_active and not self.interrupted
+                                        and self.pending_target is not None)
+                if write_ok:
+                    next_position = (int(round(motion.x)), int(round(motion.y)))
+                    if next_position != last_sent:
+                        self._write_cursor(*next_position)
+                        self.telemetry.note_cursor_write(next_position, backend)
+                        self._record_move(target)
+                        last_sent = next_position
             except Exception as exc:
                 self._record_motion_failure(backend, exc)
                 now_wall = time.time()
@@ -769,10 +930,11 @@ class MouseFollower:
                     self.motion_cache.clear()
                 motion = None
                 last_sent = None
+                last_tick = None
+                self._reset_pause()
 
-            # 新目标通知会立即唤醒；无新目标时按固定小步推进，保持速度连续。
-            with self.condition:
-                self.condition.wait(timeout=1.0 / 120.0)
+            # 新目标通知会提前唤醒，但 `_pace` 会等满剩余时间，保证输出间隔稳定。
+            deadline = self._pace(deadline, period)
 
     def update_position(
         self,

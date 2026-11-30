@@ -19,6 +19,12 @@
   "mouse_bezier_hold_max_speed": 150.0,
   "mouse_target_smooth_ms": 40,
   "mouse_bezier_profile": "outputs/human/human_profile.json",
+  "mouse_output_hz": 250,
+  "mouse_pause_enabled": true,
+  "mouse_pause_rate_hz": 0.4,
+  "mouse_pause_ms": 60,
+  "mouse_pause_sigma": 0.73,
+  "mouse_pause_max_err_px": 25,
   "motion_session_log_enabled": true,
   "replay_record_enabled": false,
   "replay_hotkey": "Alt+F10"
