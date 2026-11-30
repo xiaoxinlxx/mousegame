@@ -93,10 +93,20 @@ def main() -> None:
         assoc = [r[2]["assoc"] for r in full if r[2].get("assoc") is not None]
         assoc_cpu = [r[2]["assoc_cpu"] for r in full if r[2].get("assoc_cpu") is not None]
         if assoc_cpu:
+            gap = st.mean(assoc) - st.mean(assoc_cpu)
+            share = gap / max(1e-9, st.mean(assoc))
             print(f"assoc wall mean {st.mean(assoc):6.2f}  其中 cpu {st.mean(assoc_cpu):6.2f}"
-                  f"  → 等待 {st.mean(assoc) - st.mean(assoc_cpu):6.2f}")
-            print("  assoc 的 cpu 远小于 wall → 该段是「等」，不是「算」；"
-                  "要削的是同进程里的争用方（预览编码/HTTP 轮询/采集），不是关联代码。")
+                  f"  → 等待 {gap:6.2f}（{share * 100:.0f}%）")
+            # 这句必须跟着数据走：D-036 的旧版把它写成了固定文案，
+            # 于是「assoc 是算不是等」的局也被打印成「该削争用方」，误导了一次排查。
+            if share >= 0.5:
+                print("  assoc 一半以上的时间不在本线程账上 → 该段是「等」不是「算」；"
+                      "要削的是同进程里的争用方（预览编码/HTTP 轮询/采集），不是关联代码。")
+            elif share <= 0.2:
+                print("  assoc 的时间几乎都记在本线程 CPU 上 → 该段是「算」不是「等」；"
+                      "削争用方没用，只能削匹配本身（框数/候选数/距离矩阵）。")
+            else:
+                print("  assoc 的等待占比居中，算与等各占一半，两边都要看。")
 
     # 栈外开销：infer 与 tracker 内部计时之差
     outer = [r[0] - r[2]["total"] for r in full if r[0] is not None]
