@@ -1,0 +1,252 @@
+{
+  "info": {
+    "video": "synthetic_sine",
+    "fps": 30.0,
+    "width": 1400,
+    "height": 1000,
+    "total_frames": 181,
+    "active_frames": 181,
+    "duration_s": 6.0,
+    "description": "幅度 150 px、0.75 Hz 正弦，峰值速度约 707 px/s（考察加减速段跟随）",
+    "synthetic": true
+  },
+  "metrics": {
+    "damped": {
+      "backend": "damped",
+      "valid_ticks": 721,
+      "mean_err_px": 23.86,
+      "rms_err_px": 33.52,
+      "p95_err_px": 40.55,
+      "max_err_px": 292.97,
+      "within_5px_pct": 7.9,
+      "within_20px_pct": 41.7,
+      "run_count": 1,
+      "approach_count": 1,
+      "approach_response_63_mean_s": 0.0667,
+      "approach_settle_mean_s": null,
+      "step_count": 126,
+      "step_response_63_mean_s": null,
+      "step_settle_mean_s": null,
+      "step_rebound_mean_px": null,
+      "hold_jitter_mean_px": 19.53,
+      "endpoint_err_mean_px": 41.0,
+      "endpoint_err_max_px": 41.0,
+      "path_ratio": 1.035,
+      "lag_ms": 50.0,
+      "mean_abs_accel_px_s2": 8791.2,
+      "reversals_over_50px_s": 0,
+      "follow_error_px": {
+        "overall": {
+          "n": 721,
+          "mean": 23.86,
+          "p50": 22.65,
+          "p90": 36.91,
+          "le8_pct": 16.4,
+          "le16_pct": 32.0
+        },
+        "by_target_speed": {
+          "0-50": {
+            "n": 58,
+            "mean": 23.02,
+            "p50": 7.41,
+            "p90": 7.41,
+            "le8_pct": 93.1,
+            "le16_pct": 93.1
+          },
+          "50-150": {
+            "n": 72,
+            "mean": 7.81,
+            "p50": 7.24,
+            "p90": 15.28,
+            "le8_pct": 50.0,
+            "le16_pct": 100.0
+          },
+          "150-300": {
+            "n": 72,
+            "mean": 12.81,
+            "p50": 11.43,
+            "p90": 21.67,
+            "le8_pct": 38.9,
+            "le16_pct": 58.3
+          },
+          "300-inf": {
+            "n": 519,
+            "mean": 27.71,
+            "p50": 25.95,
+            "p90": 39.1,
+            "le8_pct": 0.0,
+            "le16_pct": 12.1
+          }
+        }
+      },
+      "approach_records": [
+        {
+          "response_63_s": 0.0667,
+          "settle_s": null,
+          "rebound_max_px": 43.0,
+          "t_s": 0.0,
+          "initial_err_px": 293.0,
+          "run_len": 721
+        }
+      ]
+    },
+    "bezier": {
+      "backend": "bezier",
+      "valid_ticks": 721,
+      "mean_err_px": 18.72,
+      "rms_err_px": 38.37,
+      "p95_err_px": 34.9,
+      "max_err_px": 298.8,
+      "within_5px_pct": 30.8,
+      "within_20px_pct": 67.5,
+      "run_count": 1,
+      "approach_count": 1,
+      "approach_response_63_mean_s": 0.1333,
+      "approach_settle_mean_s": null,
+      "step_count": 121,
+      "step_response_63_mean_s": 0.0184,
+      "step_settle_mean_s": 0.0172,
+      "step_rebound_mean_px": 7.4489,
+      "hold_jitter_mean_px": 12.61,
+      "endpoint_err_mean_px": 34.0,
+      "endpoint_err_max_px": 34.0,
+      "path_ratio": 1.02,
+      "lag_ms": 33.3,
+      "mean_abs_accel_px_s2": 17157.8,
+      "reversals_over_50px_s": 1,
+      "follow_error_px": {
+        "overall": {
+          "n": 721,
+          "mean": 18.72,
+          "p50": 12.65,
+          "p90": 30.83,
+          "le8_pct": 37.0,
+          "le16_pct": 57.0
+        },
+        "by_target_speed": {
+          "0-50": {
+            "n": 58,
+            "mean": 25.56,
+            "p50": 7.34,
+            "p90": 9.34,
+            "le8_pct": 67.2,
+            "le16_pct": 93.1
+          },
+          "50-150": {
+            "n": 72,
+            "mean": 5.94,
+            "p50": 5.1,
+            "p90": 11.35,
+            "le8_pct": 58.3,
+            "le16_pct": 100.0
+          },
+          "150-300": {
+            "n": 72,
+            "mean": 9.2,
+            "p50": 8.25,
+            "p90": 18.65,
+            "le8_pct": 50.0,
+            "le16_pct": 70.8
+          },
+          "300-inf": {
+            "n": 519,
+            "mean": 21.04,
+            "p50": 17.65,
+            "p90": 32.92,
+            "le8_pct": 28.9,
+            "le16_pct": 45.1
+          }
+        }
+      },
+      "approach_records": [
+        {
+          "response_63_s": 0.1333,
+          "settle_s": null,
+          "rebound_max_px": 37.9,
+          "t_s": 0.0,
+          "initial_err_px": 298.8,
+          "run_len": 721
+        }
+      ]
+    },
+    "abcurves": {
+      "backend": "abcurves",
+      "valid_ticks": 721,
+      "mean_err_px": 25.39,
+      "rms_err_px": 40.39,
+      "p95_err_px": 68.77,
+      "max_err_px": 287.64,
+      "within_5px_pct": 8.9,
+      "within_20px_pct": 58.1,
+      "run_count": 1,
+      "approach_count": 1,
+      "approach_response_63_mean_s": 0.125,
+      "approach_settle_mean_s": null,
+      "step_count": 126,
+      "step_response_63_mean_s": 0.0221,
+      "step_settle_mean_s": 0.021,
+      "step_rebound_mean_px": 7.6339,
+      "hold_jitter_mean_px": 55.52,
+      "endpoint_err_mean_px": 106.0,
+      "endpoint_err_max_px": 106.0,
+      "path_ratio": 1.104,
+      "lag_ms": 50.0,
+      "mean_abs_accel_px_s2": 19646.9,
+      "reversals_over_50px_s": 18,
+      "follow_error_px": {
+        "overall": {
+          "n": 721,
+          "mean": 25.39,
+          "p50": 16.92,
+          "p90": 50.82,
+          "le8_pct": 17.9,
+          "le16_pct": 47.6
+        },
+        "by_target_speed": {
+          "0-50": {
+            "n": 58,
+            "mean": 29.81,
+            "p50": 12.2,
+            "p90": 22.85,
+            "le8_pct": 19.0,
+            "le16_pct": 79.3
+          },
+          "50-150": {
+            "n": 72,
+            "mean": 14.38,
+            "p50": 13.05,
+            "p90": 24.95,
+            "le8_pct": 27.8,
+            "le16_pct": 61.1
+          },
+          "150-300": {
+            "n": 72,
+            "mean": 16.97,
+            "p50": 13.45,
+            "p90": 32.17,
+            "le8_pct": 23.6,
+            "le16_pct": 58.3
+          },
+          "300-inf": {
+            "n": 519,
+            "mean": 27.59,
+            "p50": 19.48,
+            "p90": 59.32,
+            "le8_pct": 15.6,
+            "le16_pct": 40.7
+          }
+        }
+      },
+      "approach_records": [
+        {
+          "response_63_s": 0.125,
+          "settle_s": null,
+          "rebound_max_px": 106.0,
+          "t_s": 0.0,
+          "initial_err_px": 287.6,
+          "run_len": 721
+        }
+      ]
+    }
+  }
+}

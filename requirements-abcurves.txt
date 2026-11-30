@@ -1,0 +1,9 @@
+# 可选实验环境：不要直接安装到项目现有全局 Python。
+# 推荐先执行：py -3.12 -m venv --system-site-packages .venv
+# 再执行：.venv\Scripts\python.exe -m pip install -r requirements-abcurves.txt
+# ABCurves v2.0.0 的最小官方运行时源码与模型已锁定在 third_party/ABCurves；
+# 上游提交见 third_party/ABCurves/SOURCE.txt，无需通过 GitHub 重新下载。
+numpy==2.4.6
+scipy==1.17.1
+numba==0.66.0
+llvmlite==0.48.0

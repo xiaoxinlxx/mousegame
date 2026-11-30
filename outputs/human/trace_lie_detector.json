@@ -1,0 +1,43 @@
+[
+  {
+    "duration_s": 111.6,
+    "path_px": 21761.6,
+    "speed_px_s": {
+      "mean": 195.0,
+      "p10": 63.1,
+      "p50": 186.5,
+      "p90": 580.3,
+      "p99": 1708.3,
+      "max": 13888.6
+    },
+    "step_px": {
+      "p50": 2.0,
+      "p90": 5.0,
+      "max": 53.2
+    },
+    "sample_gap_ms": {
+      "p50": 8.9,
+      "p90": 20.0
+    },
+    "pause": {
+      "gt50ms_n": 136,
+      "gt50ms_total_s": 15.08,
+      "gt50ms_share": 0.135,
+      "gt50ms_p50_ms": 78.3,
+      "idle_gt30ms_share": 0.038
+    },
+    "jitter_px": 0.76,
+    "resampled": {
+      "fps": 19.5,
+      "step_p50": 7.5,
+      "speed_p50": 147.0,
+      "speed_p90": 372.0,
+      "rev_pct": 1.39,
+      "curv_p50": 59.0,
+      "curv_p90": 237.0,
+      "turn_p50": 6.3
+    },
+    "source": "rec_20261130_110431.jsonl",
+    "events": 8723
+  }
+]

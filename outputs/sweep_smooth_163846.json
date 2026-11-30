@@ -1,0 +1,320 @@
+[
+  {
+    "tau_ms": 0.0,
+    "frames": 4978,
+    "duration_s": 446.2,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 153.4,
+    "target_speed_p90": 264.0,
+    "target_speed_max": 1529.5,
+    "err_mean": 8.02,
+    "err_p50": 6.0,
+    "err_p90": 14.42,
+    "err_le8_pct": 65.7,
+    "err_le16_pct": 92.3,
+    "cursor_step_p50": 9.22,
+    "cursor_step_p90": 14.14,
+    "cursor_step_max": 63.98,
+    "dead_frame_pct": 0.1,
+    "dir50_p90": 45.0,
+    "dir50_over45_pct": 10.0,
+    "infer_p50": null,
+    "c2r_p50": null,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 235,
+        "mean": 23.515479065006808,
+        "p50": 11.045361017187261,
+        "p90": 24.020824298928627
+      },
+      "50-150": {
+        "n": 2791,
+        "mean": 7.427683732568665,
+        "p50": 6.082762530298219,
+        "p90": 14.560219778561036
+      },
+      "150-300": {
+        "n": 1828,
+        "mean": 6.922471796019612,
+        "p50": 5.385164807134504,
+        "p90": 13.0
+      }
+    },
+    "tick": {
+      "rev2_pct": 23.29,
+      "rev2_n": 2074,
+      "tick_moving": 4976,
+      "idle_pct": 2.2,
+      "pulse_ratio": 1.06,
+      "tick_dir50_p90": 14.0
+    }
+  },
+  {
+    "tau_ms": 20.0,
+    "frames": 4978,
+    "duration_s": 446.2,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 153.4,
+    "target_speed_p90": 264.0,
+    "target_speed_max": 1529.5,
+    "err_mean": 8.03,
+    "err_p50": 6.08,
+    "err_p90": 14.32,
+    "err_le8_pct": 64.5,
+    "err_le16_pct": 92.6,
+    "cursor_step_p50": 9.43,
+    "cursor_step_p90": 14.32,
+    "cursor_step_max": 63.56,
+    "dead_frame_pct": 0.2,
+    "dir50_p90": 52.8,
+    "dir50_over45_pct": 11.7,
+    "infer_p50": null,
+    "c2r_p50": null,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 235,
+        "mean": 22.448748833750187,
+        "p50": 9.219544457292887,
+        "p90": 23.0
+      },
+      "50-150": {
+        "n": 2791,
+        "mean": 7.322514367161359,
+        "p50": 6.082762530298219,
+        "p90": 14.142135623730951
+      },
+      "150-300": {
+        "n": 1828,
+        "mean": 7.261276502620747,
+        "p50": 5.830951894845301,
+        "p90": 13.341664064126334
+      }
+    },
+    "tick": {
+      "rev2_pct": 22.61,
+      "rev2_n": 2043,
+      "tick_moving": 4976,
+      "idle_pct": 3.2,
+      "pulse_ratio": 1.08,
+      "tick_dir50_p90": 14.0
+    }
+  },
+  {
+    "tau_ms": 40.0,
+    "frames": 4978,
+    "duration_s": 446.2,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 153.4,
+    "target_speed_p90": 264.0,
+    "target_speed_max": 1529.5,
+    "err_mean": 8.46,
+    "err_p50": 6.32,
+    "err_p90": 15.52,
+    "err_le8_pct": 62.4,
+    "err_le16_pct": 90.9,
+    "cursor_step_p50": 9.22,
+    "cursor_step_p90": 14.14,
+    "cursor_step_max": 64.2,
+    "dead_frame_pct": 0.4,
+    "dir50_p90": 45.0,
+    "dir50_over45_pct": 9.8,
+    "infer_p50": null,
+    "c2r_p50": null,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 235,
+        "mean": 23.445011154701184,
+        "p50": 10.816653826391969,
+        "p90": 27.51363298439521
+      },
+      "50-150": {
+        "n": 2791,
+        "mean": 7.778187503215246,
+        "p50": 6.324555320336759,
+        "p90": 15.264337522473747
+      },
+      "150-300": {
+        "n": 1828,
+        "mean": 7.5691953045528555,
+        "p50": 6.082762530298219,
+        "p90": 13.892443989449804
+      }
+    },
+    "tick": {
+      "rev2_pct": 17.53,
+      "rev2_n": 1945,
+      "tick_moving": 4976,
+      "idle_pct": 2.7,
+      "pulse_ratio": 1.05,
+      "tick_dir50_p90": 12.5
+    }
+  },
+  {
+    "tau_ms": 60.0,
+    "frames": 4978,
+    "duration_s": 446.2,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 153.4,
+    "target_speed_p90": 264.0,
+    "target_speed_max": 1529.5,
+    "err_mean": 9.09,
+    "err_p50": 6.71,
+    "err_p90": 17.0,
+    "err_le8_pct": 59.2,
+    "err_le16_pct": 88.5,
+    "cursor_step_p50": 9.06,
+    "cursor_step_p90": 14.04,
+    "cursor_step_max": 67.62,
+    "dead_frame_pct": 0.3,
+    "dir50_p90": 37.9,
+    "dir50_over45_pct": 7.0,
+    "infer_p50": null,
+    "c2r_p50": null,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 235,
+        "mean": 25.902385829333298,
+        "p50": 13.416407864998739,
+        "p90": 32.01562118716424
+      },
+      "50-150": {
+        "n": 2791,
+        "mean": 8.406177700759946,
+        "p50": 6.708203932499369,
+        "p90": 16.76305461424021
+      },
+      "150-300": {
+        "n": 1828,
+        "mean": 7.960740611127088,
+        "p50": 6.324555320336759,
+        "p90": 14.212670403551895
+      }
+    },
+    "tick": {
+      "rev2_pct": 17.29,
+      "rev2_n": 1886,
+      "tick_moving": 4976,
+      "idle_pct": 2.9,
+      "pulse_ratio": 1.06,
+      "tick_dir50_p90": 11.4
+    }
+  },
+  {
+    "tau_ms": 80.0,
+    "frames": 4978,
+    "duration_s": 446.2,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 153.4,
+    "target_speed_p90": 264.0,
+    "target_speed_max": 1529.5,
+    "err_mean": 9.64,
+    "err_p50": 7.07,
+    "err_p90": 18.36,
+    "err_le8_pct": 57.2,
+    "err_le16_pct": 85.8,
+    "cursor_step_p50": 8.94,
+    "cursor_step_p90": 13.6,
+    "cursor_step_max": 67.01,
+    "dead_frame_pct": 0.3,
+    "dir50_p90": 32.7,
+    "dir50_over45_pct": 5.0,
+    "infer_p50": null,
+    "c2r_p50": null,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 235,
+        "mean": 28.39022485561829,
+        "p50": 17.029386365926403,
+        "p90": 34.132096331752024
+      },
+      "50-150": {
+        "n": 2791,
+        "mean": 9.072540414353705,
+        "p50": 7.0710678118654755,
+        "p90": 18.439088914585774
+      },
+      "150-300": {
+        "n": 1828,
+        "mean": 8.082955505419818,
+        "p50": 6.324555320336759,
+        "p90": 14.422205101855956
+      }
+    },
+    "tick": {
+      "rev2_pct": 13.52,
+      "rev2_n": 1724,
+      "tick_moving": 4976,
+      "idle_pct": 3.3,
+      "pulse_ratio": 1.05,
+      "tick_dir50_p90": 11.3
+    }
+  },
+  {
+    "tau_ms": 120.0,
+    "frames": 4978,
+    "duration_s": 446.2,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 153.4,
+    "target_speed_p90": 264.0,
+    "target_speed_max": 1529.5,
+    "err_mean": 10.91,
+    "err_p50": 7.28,
+    "err_p90": 23.09,
+    "err_le8_pct": 53.5,
+    "err_le16_pct": 79.9,
+    "cursor_step_p50": 8.6,
+    "cursor_step_p90": 13.04,
+    "cursor_step_max": 95.21,
+    "dead_frame_pct": 0.3,
+    "dir50_p90": 26.1,
+    "dir50_over45_pct": 2.9,
+    "infer_p50": null,
+    "c2r_p50": null,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 235,
+        "mean": 34.232834037532,
+        "p50": 26.248809496813376,
+        "p90": 42.20189569201838
+      },
+      "50-150": {
+        "n": 2791,
+        "mean": 10.822411891144094,
+        "p50": 8.06225774829855,
+        "p90": 23.430749027719962
+      },
+      "150-300": {
+        "n": 1828,
+        "mean": 8.055104680245949,
+        "p50": 6.082762530298219,
+        "p90": 14.142135623730951
+      }
+    },
+    "tick": {
+      "rev2_pct": 12.06,
+      "rev2_n": 1509,
+      "tick_moving": 4976,
+      "idle_pct": 3.8,
+      "pulse_ratio": 1.07,
+      "tick_dir50_p90": 10.2
+    }
+  }
+]

@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-11-30T12:34:44+08:00",
+  "source": {
+    "source_file": "rec_20261130_123227.jsonl",
+    "type": "header",
+    "version": 1,
+    "started_at": "2026-11-30T12:32:30+08:00",
+    "backend": "poll",
+    "target_hz": 250.0,
+    "platform": "win32",
+    "python": "3.12.10",
+    "dpi_awareness": "per-monitor-v2",
+    "screen": {
+      "width": 1920,
+      "height": 1080
+    },
+    "note": "",
+    "ended_at": "2026-11-30T12:34:44+08:00",
+    "duration_s": 134.037,
+    "events": 19265,
+    "moves": 19261,
+    "clicks": 4,
+    "achieved_hz": 249.74,
+    "gap_ms_p50": 4.06,
+    "gap_ms_p90": 10.07
+  },
+  "params": {
+    "idle_gap_s": 0.15,
+    "min_distance_px": 8.0,
+    "max_duration_s": 3.0,
+    "min_duration_s": 0.03,
+    "overshoot_px": 8.0,
+    "min_bin_n": 12,
+    "submove_gap_s": 0.1,
+    "min_submove_px": 5.0
+  },
+  "counts": {
+    "events": 19265,
+    "clicks_used": 0,
+    "strokes_used": 0,
+    "submoves_used": 0,
+    "strokes_discarded": 3,
+    "reasons": {
+      "无移动直接点击": 1,
+      "孤立的抬起": 1,
+      "耗时过长（不是一次瞄准）": 1
+    }
+  },
+  "pooled": {},
+  "by_direction": {},
+  "by_group": {},
+  "generator": {
+    "a": 0.1,
+    "b": 0.055,
+    "t_std_s": 0.03,
+    "curve": [],
+    "arc_mean": 0.0,
+    "arc_std": 0.02,
+    "head": 0.3,
+    "mid": 0.45,
+    "tail": 0.25,
+    "hold_mean_s": 0.09,
+    "hold_std_s": 0.02,
+    "press_delay_mean_s": 0.1,
+    "press_delay_std_s": 0.04,
+    "ov_prob": 0.0,
+    "ov_px": 0.0,
+    "jitter_px": 0.0
+  }
+}

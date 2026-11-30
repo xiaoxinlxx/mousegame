@@ -1,0 +1,236 @@
+[
+  {
+    "name": "session_20261126_154058_1_20261126_154058_25704",
+    "kind": "ours",
+    "params": {
+      "speed": 1.8,
+      "humanized": true,
+      "abcurves_pixels_per_count": 4.0,
+      "abcurves_time_rate": 1.0,
+      "abcurves_catchup_gain": 5.0,
+      "feedforward": true,
+      "feedforward_lead_ms": 20.0,
+      "error_tier": false,
+      "coast_ms": 100.0
+    },
+    "frames": 6181,
+    "duration_s": 329.72,
+    "fps": 19.7,
+    "fps_p10": 15.3,
+    "target_speed_p50": 143.8,
+    "target_speed_p90": 252.0,
+    "target_speed_max": 1259.8,
+    "err_mean": 15.54,
+    "err_p50": 5.39,
+    "err_p90": 13.0,
+    "err_le8_pct": 69.4,
+    "err_le16_pct": 94.4,
+    "cursor_step_p50": 8.25,
+    "cursor_step_p90": 15.52,
+    "cursor_step_max": 1086.95,
+    "dead_frame_pct": 0.5,
+    "dir50_p90": 49.4,
+    "dir50_over45_pct": 11.7,
+    "infer_p50": 49.8,
+    "c2r_p50": 50.4,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 708,
+        "mean": 5.2399433782229385,
+        "p50": 0.0,
+        "p90": 9.486832980505138
+      },
+      "50-150": {
+        "n": 3562,
+        "mean": 15.432426584958655,
+        "p50": 5.830951894845301,
+        "p90": 12.727922061357855
+      },
+      "150-300": {
+        "n": 1910,
+        "mean": 19.549288164222645,
+        "p50": 6.082762530298219,
+        "p90": 14.142135623730951
+      }
+    }
+  },
+  {
+    "name": "session_20261126_154756_1_20261126_154756_5008",
+    "kind": "ours",
+    "params": {
+      "speed": 1.8,
+      "humanized": true,
+      "abcurves_pixels_per_count": 4.0,
+      "abcurves_time_rate": 1.0,
+      "abcurves_catchup_gain": 5.0,
+      "feedforward": true,
+      "feedforward_lead_ms": 20.0,
+      "error_tier": false,
+      "coast_ms": 100.0
+    },
+    "frames": 1739,
+    "duration_s": 95.58,
+    "fps": 19.2,
+    "fps_p10": 15.1,
+    "target_speed_p50": 168.2,
+    "target_speed_p90": 277.4,
+    "target_speed_max": 694.8,
+    "err_mean": 6.96,
+    "err_p50": 6.32,
+    "err_p90": 12.81,
+    "err_le8_pct": 64.7,
+    "err_le16_pct": 95.2,
+    "cursor_step_p50": 10.0,
+    "cursor_step_p90": 17.0,
+    "cursor_step_max": 40.05,
+    "dead_frame_pct": 0.4,
+    "dir50_p90": 46.3,
+    "dir50_over45_pct": 11.0,
+    "infer_p50": 51.2,
+    "c2r_p50": 51.6,
+    "paced_substeps_p50": null,
+    "offset": null,
+    "bands": {
+      "0-50": {
+        "n": 226,
+        "mean": 4.9631452246590095,
+        "p50": 4.47213595499958,
+        "p90": 10.770329614269007
+      },
+      "50-150": {
+        "n": 449,
+        "mean": 7.918098690599171,
+        "p50": 7.0710678118654755,
+        "p90": 14.035668847618199
+      },
+      "150-300": {
+        "n": 1063,
+        "mean": 6.974188001220255,
+        "p50": 6.324555320336759,
+        "p90": 12.529964086141668
+      }
+    }
+  },
+  {
+    "name": "session_20261126_155237_423598_BJT_shapes_g1_754d9c9f",
+    "kind": "reference",
+    "params": {
+      "algorithm_version": "spin-orbit-v2.5-continuous-target",
+      "deliveries": {
+        "HumanPursuitFilter (paced_60hz)": 2189
+      },
+      "moved_frames": 1911,
+      "target_spec": "unknown"
+    },
+    "frames": 2189,
+    "duration_s": 69.49,
+    "fps": 30.3,
+    "fps_p10": 27.4,
+    "target_speed_p50": 169.1,
+    "target_speed_p90": 259.2,
+    "target_speed_max": 899.2,
+    "err_mean": 8.68,
+    "err_p50": 3.66,
+    "err_p90": 9.01,
+    "err_le8_pct": 87.4,
+    "err_le16_pct": 96.6,
+    "cursor_step_p50": 5.83,
+    "cursor_step_p90": 9.06,
+    "cursor_step_max": 33.02,
+    "dead_frame_pct": 3.2,
+    "dir50_p90": 19.1,
+    "dir50_over45_pct": 2.3,
+    "infer_p50": 31.1,
+    "c2r_p50": 39.3,
+    "paced_substeps_p50": 2,
+    "offset": [
+      3.9,
+      114.2
+    ],
+    "bands": {
+      "0-50": {
+        "n": 85,
+        "mean": 6.745789916201156,
+        "p50": 6.128722764934422,
+        "p90": 10.438728387653473
+      },
+      "50-150": {
+        "n": 427,
+        "mean": 8.019603252113567,
+        "p50": 5.361622101900542,
+        "p90": 11.01672913043199
+      },
+      "150-300": {
+        "n": 1398,
+        "mean": 8.98769167354168,
+        "p50": 3.21140326999119,
+        "p90": 7.048339203430506
+      },
+      "300-inf": {
+        "n": 1,
+        "mean": 19.54580208084938,
+        "p50": 19.54580208084938,
+        "p90": 19.54580208084938
+      }
+    }
+  },
+  {
+    "name": "session_20261126_155504_323396_BJT_shapes_g1_1e8aac3c",
+    "kind": "reference",
+    "params": {
+      "algorithm_version": "spin-orbit-v2.5-continuous-target",
+      "deliveries": {
+        "HumanPursuitFilter (paced_60hz)": 1887
+      },
+      "moved_frames": 1559,
+      "target_spec": "unknown"
+    },
+    "frames": 1887,
+    "duration_s": 60.48,
+    "fps": 30.3,
+    "fps_p10": 21.3,
+    "target_speed_p50": 139.8,
+    "target_speed_p90": 209.4,
+    "target_speed_max": 899.2,
+    "err_mean": 16.38,
+    "err_p50": 3.37,
+    "err_p90": 9.77,
+    "err_le8_pct": 87.0,
+    "err_le16_pct": 92.8,
+    "cursor_step_p50": 5.0,
+    "cursor_step_p90": 8.0,
+    "cursor_step_max": 36.35,
+    "dead_frame_pct": 7.2,
+    "dir50_p90": 22.1,
+    "dir50_over45_pct": 2.2,
+    "infer_p50": 31.4,
+    "c2r_p50": 39.2,
+    "paced_substeps_p50": 2,
+    "offset": [
+      3.8,
+      114.2
+    ],
+    "bands": {
+      "0-50": {
+        "n": 98,
+        "mean": 29.166448462036573,
+        "p50": 5.468126077482916,
+        "p90": 25.38675997691909
+      },
+      "50-150": {
+        "n": 918,
+        "mean": 16.60571794940919,
+        "p50": 3.290864408397862,
+        "p90": 12.176603181705987
+      },
+      "150-300": {
+        "n": 543,
+        "mean": 13.69468031187775,
+        "p50": 3.301203098229583,
+        "p90": 7.117944327587195
+      }
+    }
+  }
+]

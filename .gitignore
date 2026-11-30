@@ -1,0 +1,38 @@
+# ---- 数据与模型权重：体积大、可由原始数据重新生成，不入库 ----
+# 分类/ = 14 GB 标注数据集（12752 个文件）
+/分类/
+# train/ = 训练输出；models/ = 训练得到的检测器；weights/ = YOLO 预训练权重
+/train/
+/models/
+/weights/
+.venv/
+__pycache__/
+*.pyc
+
+# ---- 运行时大文件 ----
+*.avi
+*.mp4
+*.pt
+*.onnx
+*.engine
+# 265 MB 逐帧会话日志、临时目录、旧代码备份、22 MB 状态流
+/outputs/sessions/
+/outputs/tmp/
+/outputs/code_backup_*/
+/outputs/stage0_damped_status.jsonl
+
+# third_party 里 vendored 的 abcurves 推理模型是运行必需（2.6 MB），放行
+!third_party/ABCurves/models/**
+
+# ---- 临时文件 ----
+# 网页端设置写入时留下的 tmpXXXX.json
+tmp*.json
+web_gui_8088.pid
+*.log
+*.part
+*.bak
+# pip 下载/解包的临时目录、WorkBuddy 缓存的源码包（.workbuddy/memory 会保留）
+pip-*/
+.workbuddy/downloads/
+# 只下载下来参考的第三方页面
+滑鼠*.html
