@@ -24,8 +24,15 @@ def runtime_identity(tracker, requested_algorithm=None):
             loaded_hash = getattr(getattr(tracker, 'identity_model', None), 'sha256', None) if kind == 'motion_identity' else None
             weights[kind] = dict(file=path.name, path=display_path(path), sha256=loaded_hash or hashlib.sha256(path.read_bytes()).hexdigest())
     detector=getattr(tracker, 'detector', None)
+    inference = None
+    if detector is not None and hasattr(detector, 'inference_status'):
+        try:
+            inference = detector.inference_status()
+        except Exception as exc:  # 诊断字段绝不能让会话起不来
+            inference = dict(error=f'{type(exc).__name__}: {exc}')
     execution=dict(device=getattr(detector, 'device', None), imgsz=getattr(detector, 'imgsz', None),
                    half=getattr(detector, 'half', None),
+                   inference=inference,
                    background_registration=getattr(tracker, 'registration_version', None),
                    track_profile=os.environ.get('LIE_TRACK_PROFILE', '') == '1',
                    torch_cpu_threads=getattr(detector, 'cpu_threads', None),

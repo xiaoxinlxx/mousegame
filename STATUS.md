@@ -3,7 +3,18 @@
 最后更新：2026-11-30
 
 ## 已完成
-### 本次：fp16 的「1 px」验完——典型只有 0.09 px、无系统偏移，对 2.7 px 预算只加 0.2%；身份层需实机 A/B（D-039）
+### 本次：fp16+Graph 接入主链路（默认关，`LIE_YOLO_GRAPH=1` 开）——整帧 32.2 → 23.6 ms，精度与 D-039 同构（D-040）
+- 新 `tracker/yolo_graph.py`；改 `tracker/yolo_tracker.py`（`YoloConfig.graph`、缓存键带精度档、`detect` 两条实现、`_rebuild_fp32`、`inference_status`）、`tracker/yolo_motion_tracker.py`、`tools/local_model.py`、`tools/runtime_identity.py`、两个离线工具加 `--graph`。**默认行为（fp32 `predict`）一行未改。**
+- **开关只有两态**：fp32 / fp16+Graph。`LIE_YOLO_GRAPH=1` 开；`LIE_YOLO_HALF=1` 自动升级成组合（单独半精度是负优化，D-038）；`LIE_YOLO_GRAPH=0` 强制 fp32。**代码里已没有「fp16 eager」这一档。**
+- **为什么不能替换 `forward`**：`BasePredictor.setup_model` 每帧 `deepcopy(model)`，图绑定的权重指针跨帧就是悬空的。组合路径自己复刻 `predict` 的 letterbox + NMS（D-038 验过 fp32 0.0001 px）。
+- **耗时**：整帧 `_track` **32.22 → 23.62 ms（−8.60，−26.7%）**；单次 `detect`（646×432）**15.06 → 10.89 ms**。注意整帧差额含「跳过 predict 每帧 deepcopy」，不全是图——真机看 `stage_ms["yolo"]`。
+- **精度**（900 帧 / 132 初始化）：框中心 Δ p50 0.114 / p90 0.271 / max 0.853；真身选中 **0 分歧**；`ratios` argmax **0/132**；**目标点 p50/p90 0.000、max 0.250 px**；框数 899/900（仍是第 107 帧 `conf=0.1508` 的贴线框）。
+- **保护**：同形状连续 2 帧才捕图 → 换 arena 自动重捕（累计 4 次封顶）→ 构图/replay/预算异常则**本帧 eager 出框**（实测 26.3 ms、框数正确）、**下一帧重建 fp32**（221 ms）并记录 `error`。一次性构图成本 **61–71 ms**（开局第 2 帧），显存 **+72 MiB**（140/196 MiB）。
+- **诊断**：逐帧 `identity_diagnostics` 新增 `inference`（原有 12 键一字未动，单测锁死）；会话 `runtime.execution.inference` 记开局档位。离线整链实跑确认 132 帧全带、`shape=[512,768]`、`fallbacks=0`。
+- 新 `tests/test_yolo_graph.py` 22 项，回归 **236 项全绿**；`py_compile`、`node --check` 通过。
+- **待验**：实机 `stage_ms["yolo"]` 的真实增益、身份层 A/B、70 ms 构图抖动是否可接受。
+
+### 上次：fp16 的「1 px」验完——典型只有 0.09 px、无系统偏移，对 2.7 px 预算只加 0.2%；身份层需实机 A/B（D-039）
 - 新建 `tools/compare_yolo_precision.py`（`run` / `compare` / `survey` / `compare-survey`），**主链路一行未动**。
 - **确定性基线**：同配置 fp32 跑两遍，900 帧、1829 个框对，框中心/目标点/诱饵 offset 全部 **0.000**——整链逐位确定，后面量到的差异只能来自 fp16。
 - **真实视频整链**（`cycle_00065.avi`，132 帧初始化）：框中心 Δ p50 **0.089** / p90 0.241 / max 1.134；选中框（真身）**分歧 0/132**；`ratios` 逐框 |Δ| p90 0.0060、argmax **0/132 分歧**；白色占比 |Δ| **0.0000**；**目标点 p50 0.000 / p90 0.000 / max 0.273 px**。

@@ -58,6 +58,13 @@ class YoloMotionTracker(YoloStartupTracker):
         """
         return None
 
+    def _inference_status(self):
+        # 诊断字段：桩检测器/未加载模型时不能因为缺这个方法就打断跟踪
+        fn=getattr(self.detector,'inference_status',None)
+        if fn is None:return {'mode':'unknown'}
+        try:return fn()
+        except Exception:return {'mode':'unknown'}
+
     def _smooth(self,raw,frame_shape):
         # MotionDecoder already filters measurements and hypotheses. A second
         # follower filter introduces avoidable delay after identity recovery.
@@ -129,7 +136,7 @@ class YoloMotionTracker(YoloStartupTracker):
                     used=2,box=[float(center[0]+ox),float(center[1]+oy)],
                     residual=None if rc[bright[k]] is None else [float(rc[bright[k]][0]+ox),float(rc[bright[k]][1]+oy)],
                     white=[float(point[0]+ox),float(point[1]+oy)],
-                    size=[float(b[2]-b[0]),float(b[3]-b[1])]))
+                    size=[float(b[2]-b[0]),float(b[3]-b[1])]),inference=self._inference_status())
                 return
         if self._transparent_since is None:self._transparent_since=t
         if t-self._transparent_since>=.5:self._white_finished=True
@@ -157,4 +164,5 @@ class YoloMotionTracker(YoloStartupTracker):
             center_probe=probe,
             recovery_confirmation=dict(self.decoder.recovery_info),
             point_motion_support=probabilities.tolist(),box_ids=box_ids.tolist(),
+            inference=self._inference_status(),
             hypotheses=[dict(position=h['p'].tolist(),score=h['score'],unseen_seconds=h['unseen']) for h in self.decoder.beam])

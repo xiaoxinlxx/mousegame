@@ -545,7 +545,17 @@ def format_report(report: dict) -> str:
 # ------------------------------------------------------------------ 跑一遍整条链
 
 
-def run_video(video: Path, half: bool, label: str, max_frames: int = 0) -> dict:
+def apply_inference_env(half: bool, graph: bool) -> None:
+    """把 --half/--graph 收敛成唯一的两档：都不给=fp32，给了任一=combo。"""
+    if half or graph:
+        os.environ["LIE_YOLO_GRAPH"] = "1"
+        os.environ.pop("LIE_YOLO_HALF", None)
+    else:
+        os.environ.pop("LIE_YOLO_GRAPH", None)
+        os.environ.pop("LIE_YOLO_HALF", None)
+
+
+def run_video(video: Path, half: bool, label: str, max_frames: int = 0, graph: bool = False) -> dict:
     """用生产的追踪器（YoloMotionTracker + 状态机）把整段视频跑一遍，逐帧落记录。"""
     import cv2
 
@@ -554,10 +564,7 @@ def run_video(video: Path, half: bool, label: str, max_frames: int = 0) -> dict:
     from tracker.yolo_motion_tracker import YoloMotionTracker
     from tracker.yolo_tracker import YoloShapeDetector
 
-    if half:
-        os.environ["LIE_YOLO_HALF"] = "1"
-    else:
-        os.environ.pop("LIE_YOLO_HALF", None)
+    apply_inference_env(half, graph)
 
     class RecordingTracker(YoloMotionTracker):
         """把每帧的 TrackResult 与逐框白色占比存下来。
@@ -653,6 +660,7 @@ def run_video(video: Path, half: bool, label: str, max_frames: int = 0) -> dict:
         "half": bool(detector.half),
         "device": detector.device,
         "imgsz": detector.imgsz,
+        "inference": detector.inference_status(),
         "fps": fps,
         "frames_total": frames_total,
         "frames_run": idx,
@@ -687,16 +695,14 @@ def sample_frames(frames_dir: Path, count: int) -> list[Path]:
     return picked[:count]
 
 
-def survey_frames(frames_dir: Path, count: int, half: bool, label: str) -> dict:
+def survey_frames(frames_dir: Path, count: int, half: bool, label: str,
+                  graph: bool = False) -> dict:
     """只跑检测器：真实游戏帧上 fp32/fp16 的框数、框位统计。抽样帧不连续，只做框层。"""
     import cv2
 
     from tracker.yolo_tracker import YoloShapeDetector
 
-    if half:
-        os.environ["LIE_YOLO_HALF"] = "1"
-    else:
-        os.environ.pop("LIE_YOLO_HALF", None)
+    apply_inference_env(half, graph)
 
     detector = YoloShapeDetector()
     files = sample_frames(frames_dir, count)
@@ -714,7 +720,8 @@ def survey_frames(frames_dir: Path, count: int, half: bool, label: str) -> dict:
             sys.stdout.flush()
     print(f"\r{label}: {len(records)} 帧跑完" + " " * 20)
     return {"label": label, "half": bool(detector.half), "device": detector.device,
-            "imgsz": detector.imgsz, "dir": str(frames_dir), "frames": records}
+            "imgsz": detector.imgsz, "inference": detector.inference_status(),
+            "dir": str(frames_dir), "frames": records}
 
 
 def compare_survey(a: dict, b: dict) -> dict:
@@ -794,9 +801,10 @@ def main(argv: list[str] | None = None) -> int:
 
     r = sub.add_parser("run", help="跑一遍整条追踪链并落逐帧记录")
     r.add_argument("--video", default=str(DEFAULT_VIDEO))
-    r.add_argument("--half", action="store_true", help="等价于 LIE_YOLO_HALF=1")
+    r.add_argument("--half", action="store_true", help="等价于 LIE_YOLO_GRAPH=1（fp16+Graph 组合）")
     r.add_argument("--label", default="")
     r.add_argument("--frames", type=int, default=0, help="只跑前 N 帧（0 = 全部）")
+    r.add_argument("--graph", action="store_true", help="fp16+Graph 组合（与 --half 同义）")
     r.add_argument("--json", default="", help="记录写到这个路径")
 
     c = sub.add_parser("compare", help="对比两份 run 产物")
@@ -808,6 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dir", default=str(DEFAULT_FRAMES_DIR))
     s.add_argument("--count", type=int, default=320)
     s.add_argument("--half", action="store_true")
+    s.add_argument("--graph", action="store_true")
     s.add_argument("--label", default="")
     s.add_argument("--json", default="")
 
@@ -819,8 +828,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "run":
-        label = args.label or ("fp16" if args.half else "fp32")
-        report = run_video(Path(args.video), args.half, label, args.frames)
+        label = args.label or ("fp16+graph" if (args.half or args.graph) else "fp32")
+        report = run_video(Path(args.video), args.half, label, args.frames, graph=args.graph)
         if args.json:
             out = Path(args.json)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -830,8 +839,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "survey":
-        label = args.label or ("fp16" if args.half else "fp32")
-        report = survey_frames(Path(args.dir), args.count, args.half, label)
+        label = args.label or ("fp16+graph" if (args.half or args.graph) else "fp32")
+        report = survey_frames(Path(args.dir), args.count, args.half, label, graph=args.graph)
         if args.json:
             out = Path(args.json)
             out.parent.mkdir(parents=True, exist_ok=True)

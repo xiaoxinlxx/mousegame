@@ -15,6 +15,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -22,6 +23,8 @@ import numpy as np
 
 from .baseline_tracker import CausalShapeTracker as BaselineTracker, TrackerConfig, TrackResult
 from .phase_registration import PhaseRegistration
+from .yolo_graph import (MODE_COMBO, MODE_OFF, CudaGraphForward, LetterBoxer,
+                         postprocess, resolve_mode, to_tensor)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WEIGHTS = ROOT / "models" / "lie_yolo11s.pt"
@@ -79,6 +82,23 @@ def _thread_cpu_s() -> float:
 if PROFILE_STAGES:  # pragma: no cover - 只在排查时执行，把标定挪到 import 期
     _thread_cpu_s()
 
+@lru_cache(maxsize=1)
+def half_predict_kwargs() -> dict:
+    """半精度 predict 的等价参数：新版用 quantize=16，旧版只有 half=True。
+
+    ultralytics 8.4 起 `half` 已弃用且每帧打一条 WARNING（30 fps 会刷屏），
+    但旧版没有 `quantize`。按 DEFAULT_CFG 里的键探测，只探一次。
+    """
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+
+        if "quantize" in DEFAULT_CFG_DICT:
+            return {"quantize": 16}
+    except Exception:  # pragma: no cover - 旧版没有这个符号
+        pass
+    return {"half": True}
+
+
 # 相位相关峰值低于此值视为背景跳切，此帧不使用残差判据
 MIN_SHIFT_RESPONSE = 0.3
 # 配准残差中低于此灰度差的部分视为纹理插值与压缩噪声
@@ -104,10 +124,14 @@ class YoloConfig:
     iou: float = 0.6
     threads: int = 0
     half: bool = False
+    # 组合加速开关：只有「半精度 + CUDA Graph」一种可用组合（D-038/D-039）。
+    # 单独开 graph 会自动带上半精度；单独开 half 也会升级成组合。
+    graph: bool = False
 
     @classmethod
     def from_env(cls) -> "YoloConfig":
         env = os.environ
+        mode = resolve_mode(env)
         return cls(
             weights=env.get("LIE_YOLO_WEIGHTS", ""),
             device=env.get("LIE_YOLO_DEVICE", ""),
@@ -115,14 +139,17 @@ class YoloConfig:
             conf=float(env.get("LIE_YOLO_CONF", "0.15") or 0.15),
             iou=float(env.get("LIE_YOLO_IOU", "0.6") or 0.6),
             threads=int(env.get("LIE_YOLO_THREADS", "0") or 0),
-            half=env.get("LIE_YOLO_HALF", "") in ("1", "true", "True"),
+            half=mode.half,
+            graph=mode.graph,
         )
 
 
 class YoloShapeDetector:
-    """YOLO 推理封装；同一权重与设备在进程内只加载一次。"""
+    """YOLO 推理封装；同一权重、设备与精度档在进程内只加载一次。"""
 
-    _models: dict[tuple[str, str], object] = {}
+    # 键里必须带精度档：CUDA Graph 组合会 `model.half()` 原地改权重，
+    # 若与 fp32 共用同一实例，同进程里后建的 fp32 检测器会拿到半精度权重。
+    _models: dict[tuple[str, str, str], object] = {}
     _lock = threading.Lock()
 
     def __init__(self, config: YoloConfig | None = None) -> None:
@@ -138,7 +165,7 @@ class YoloShapeDetector:
         application_cv_threads = cv2.getNumThreads()
         try:
             import torch
-            from ultralytics import YOLO
+            from ultralytics import YOLO  # noqa: F401  (仅用于确认依赖存在)
         except ImportError as exc:
             raise ImportError("YOLO 跟踪需要 ultralytics，请先运行 一键安装环境.cmd") from exc
 
@@ -161,24 +188,125 @@ class YoloShapeDetector:
         self.conf = cfg.conf
         self.iou = cfg.iou
         # FP16 只在 CUDA 上有意义；CPU 上 ultralytics 会忽略或报错，这里显式挡住。
-        # 只在为真时才把这个 kwarg 传下去——新版 ultralytics 对显式传入 half=
-        # 会每帧打一条弃用警告，日志会被刷屏。
-        self.half = bool(cfg.half) and device.startswith("cuda")
-        self._predict_extra = {"half": True} if self.half else {}
-        key = (str(weights.resolve()), device)
+        # 半精度只与 CUDA Graph 组合出现（D-038：单独半精度是负优化），
+        # 所以 `half=True` 且没有 graph 也一律升级成组合，不提供 fp16-eager 档。
+        on_cuda = device.startswith("cuda")
+        wanted = bool(cfg.graph or cfg.half)
+        self.graph_requested = wanted and on_cuda
+        self.half = self.graph_requested
+        # 只在降级走 predict 时用到（组合路径不经过 predict）
+        self._predict_extra = half_predict_kwargs() if self.half else {}
+        self._torch = torch
+        self.weights = weights
+        self.model = self._load_model(weights, device, self.half)
+        self.inference_mode = MODE_COMBO if self.half else MODE_OFF
+        self.graph_error = ""
+        self._graph: CudaGraphForward | None = None
+        self._lb: LetterBoxer | None = None
+        self._pending_fp32 = False
+        self._fp32_retries = 0
+        if self.half:
+            self._install_graph()
+        elif wanted:
+            self.graph_error = "CUDA Graph 需要 cuda 设备，已按 fp32 运行"
+
+    @classmethod
+    def _cache_key(cls, weights: Path, device: str, half: bool) -> tuple[str, str, str]:
+        return (str(Path(weights).resolve()), device, "fp16" if half else "fp32")
+
+    @classmethod
+    def forget(cls, weights, device: str) -> None:
+        """丢掉某权重/设备下所有精度档的缓存（模型加载失败时清理用）。"""
+        prefix = (str(Path(weights).resolve()), device)
+        with cls._lock:
+            for key in [k for k in cls._models if k[:2] == prefix]:
+                cls._models.pop(key, None)
+
+    def _load_model(self, weights: Path, device: str, half: bool):
+        from ultralytics import YOLO
+
+        key = self._cache_key(weights, device, half)
         with self._lock:
             model = self._models.get(key)
             if model is None:
                 model = YOLO(str(weights))
+                if half:
+                    # 组合路径直接用 model.model 推理（不走 predict 的 deepcopy），
+                    # 所以这里要把权重和模块都搬到 GPU 上。
+                    model.model.half().to(device).eval()
                 # 首次推理含权重融合与内存分配，预热后游戏开始时不会卡顿
                 model.predict(np.zeros((480, 720, 3), np.uint8), imgsz=self.imgsz, device=device,
-                              verbose=False, **self._predict_extra)
+                              verbose=False, **(half_predict_kwargs() if half else {}))
                 self._models[key] = model
+        return model
+
+    def _install_graph(self) -> None:
+        try:
+            self._lb = LetterBoxer(self.imgsz)
+            self._graph = CudaGraphForward(self.model.model, self.device,
+                                           on_fail=self._note_graph_failure)
+            self.inference_mode = MODE_COMBO
+        except Exception as exc:
+            self.graph_error = f"初始化失败: {type(exc).__name__}: {exc}"
+            self._graph = None
+            self.inference_mode = MODE_OFF
+            self._pending_fp32 = True  # 已半精度化，必须重建回 fp32
+
+    def _note_graph_failure(self, reason: str) -> None:
+        """图失效：本帧仍由 eager 出框，下一帧重建 fp32 模型回到 predict 原路径。"""
+        self.graph_error = reason
+        self._graph = None
+        self._pending_fp32 = True
+
+    def _rebuild_fp32(self) -> None:
+        try:
+            model = self._load_model(self.weights, self.device, half=False)
+        except Exception as exc:
+            # 重建失败（显存不足等）：下一帧再试，最多 3 次；期间用半精度 predict 兜底出框
+            self._fp32_retries += 1
+            self.graph_error = f"{self.graph_error}；fp32 重建失败: {type(exc).__name__}: {exc}"
+            self._pending_fp32 = self._fp32_retries < 3
+            return
         self.model = model
-        self.weights = weights
+        self.half = False
+        self._predict_extra = {}
+        self._graph = None
+        self._fp32_retries = 0
+        self.inference_mode = MODE_OFF
+
+    def inference_status(self) -> dict:
+        """当前推理档位（写进会话日志的 execution 块与逐帧 identity_diagnostics）。"""
+        return {
+            "requested": "fp16+graph" if self.graph_requested else "fp32",
+            "mode": MODE_COMBO if self._graph is not None else MODE_OFF,
+            "half": bool(self.half),
+            "graph": self._graph.status() if self._graph is not None else None,
+            "error": self.graph_error or None,
+        }
 
     def detect(self, image: np.ndarray) -> np.ndarray:
         """返回 (N, 5) 的 [x1, y1, x2, y2, conf]，坐标为输入图像像素。"""
+        if self._pending_fp32:
+            self._pending_fp32 = False
+            self._rebuild_fp32()
+        if self._graph is not None:
+            return self._detect_graph(image)
+        return self._detect_predict(image)
+
+    def _detect_graph(self, image: np.ndarray) -> np.ndarray:
+        """组合路径：letterbox + tensor + forward（CUDA Graph）+ NMS。"""
+        try:
+            padded, ratio, pad = self._lb(image)
+            x = to_tensor(padded, self.device, True)
+            with self._torch.inference_mode():
+                pred = self._graph(x)
+            return postprocess(pred, ratio, pad, image.shape[:2], self.conf, self.iou, self.imgsz)
+        except Exception as exc:
+            self._note_graph_failure(f"graph 路径异常: {type(exc).__name__}: {exc}")
+            return self._detect_predict(image)
+
+    def _detect_predict(self, image: np.ndarray) -> np.ndarray:
+        """默认路径：完全走 ultralytics 的 predict（fp32，与历史行为一致）。"""
         result = self.model.predict(image, imgsz=self.imgsz, conf=self.conf, iou=self.iou,
                                     device=self.device, verbose=False, **self._predict_extra)[0]
         boxes = result.boxes

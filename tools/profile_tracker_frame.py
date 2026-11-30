@@ -102,10 +102,11 @@ def sweep_detector(crop: np.ndarray, configs) -> None:
     from tracker.yolo_tracker import YoloConfig, YoloShapeDetector
 
     print(f"检测器扫描（输入 {crop.shape[1]}x{crop.shape[0]}）")
-    print(f"{'imgsz':>6} {'half':>5} {'mean ms':>8} {'p50 ms':>7} {'fps':>6} {'框数':>4}")
-    print("-" * 44)
-    for imgsz, half in configs:
-        det = YoloShapeDetector(YoloConfig(device="cuda:0", imgsz=imgsz, half=half))
+    print(f"{'imgsz':>6} {'graph':>6} {'mean ms':>8} {'p50 ms':>7} {'fps':>6} {'框数':>4}")
+    print("-" * 48)
+    for imgsz, half, graph in configs:
+        # half 现在只在组合里出现（fp16 单独开是负优化，D-038）
+        det = YoloShapeDetector(YoloConfig(device="cuda:0", imgsz=imgsz, half=half, graph=graph))
         for _ in range(5):
             det.detect(crop)
         ts, counts = [], []
@@ -116,7 +117,7 @@ def sweep_detector(crop: np.ndarray, configs) -> None:
             counts.append(len(boxes))
         ts.sort()
         mean = sum(ts) / len(ts)
-        print(f"{imgsz:>6} {str(half):>5} {mean:>8.2f} {ts[len(ts) // 2]:>7.2f}"
+        print(f"{imgsz:>6} {str(det.inference_status()['mode']):>6} {mean:>8.2f} {ts[len(ts) // 2]:>7.2f}"
               f" {1000.0 / mean:>6.1f} {int(np.median(counts)):>4}")
 
 
@@ -144,7 +145,8 @@ def main() -> None:
             x0 = max(0, (iw - w) // 2)
             y0 = max(0, (ih - h) // 2)
             crop = img[y0:y0 + h, x0:x0 + w]
-        sweep_detector(crop, [(768, False), (768, True), (640, False), (640, True), (512, True)])
+        sweep_detector(crop, [(768, False, False), (768, True, True), (640, False, False),
+                             (640, True, True), (512, True, True)])
         return
 
     tracker = YoloMotionTracker()

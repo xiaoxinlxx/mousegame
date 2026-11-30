@@ -1,0 +1,320 @@
+"""CUDA Graph 组合开关与回退逻辑的离线测试（不需要 GPU / 权重）。
+
+真机跑的是 `LIE_YOLO_GRAPH=1` + 真实帧；这里锁死三件会影响结论的事：
+1. 开关只有「fp32 / fp16+Graph」两档，半精度单独开必须被升级，不能悄悄跑 fp16-eager；
+2. 形状绑定：换 arena 必须重捕，捕图次数封顶，不能每帧构图；
+3. 任何构图/replay 异常都只能影响当前帧（仍用 eager 出正确结果），并且只通知一次回退。
+"""
+import os
+import unittest
+from unittest import mock
+
+from tracker.yolo_graph import (MODE_COMBO, MODE_OFF, CudaGraphForward, GraphPolicy,
+                               parse_flag, resolve_mode)
+
+
+class ParseFlagTest(unittest.TestCase):
+    def test_truthy_and_falsy(self):
+        for value in ("1", "true", "True", "yes", "on", " ON "):
+            self.assertIs(parse_flag(value), True, value)
+        for value in ("0", "false", "False", "no", "off"):
+            self.assertIs(parse_flag(value), False, value)
+
+    def test_absent_and_garbage(self):
+        self.assertIsNone(parse_flag(None))
+        self.assertIsNone(parse_flag(""))
+        self.assertIsNone(parse_flag("maybe"))
+
+
+class ResolveModeTest(unittest.TestCase):
+    def test_default_is_fp32(self):
+        mode = resolve_mode({})
+        self.assertEqual(mode.mode, MODE_OFF)
+        self.assertFalse(mode.half)
+        self.assertFalse(mode.graph)
+
+    def test_graph_implies_half(self):
+        mode = resolve_mode({"LIE_YOLO_GRAPH": "1"})
+        self.assertEqual(mode.mode, MODE_COMBO)
+        self.assertTrue(mode.half and mode.graph)
+
+    def test_half_alone_upgrades_to_combo(self):
+        # 单独半精度是负优化（D-038），不能留这个状态
+        mode = resolve_mode({"LIE_YOLO_HALF": "1"})
+        self.assertEqual(mode.mode, MODE_COMBO)
+        self.assertTrue(mode.graph)
+        self.assertIn("组合", mode.note)
+
+    def test_graph_off_wins_over_half(self):
+        mode = resolve_mode({"LIE_YOLO_GRAPH": "0", "LIE_YOLO_HALF": "1"})
+        self.assertEqual(mode.mode, MODE_OFF)
+        self.assertFalse(mode.half)
+        self.assertIn("忽略", mode.note)
+
+    def test_graph_on_with_explicit_half_off(self):
+        mode = resolve_mode({"LIE_YOLO_GRAPH": "1", "LIE_YOLO_HALF": "0"})
+        self.assertEqual(mode.mode, MODE_COMBO)
+
+
+class GraphPolicyTest(unittest.TestCase):
+    def test_needs_two_consecutive_hits(self):
+        policy = GraphPolicy(stable_hits=2)
+        self.assertFalse(policy.offer((544, 768), "half"))
+        self.assertTrue(policy.offer((544, 768), "half"))
+
+    def test_shape_change_restarts_counting(self):
+        policy = GraphPolicy(stable_hits=2)
+        policy.offer((544, 768), "half")
+        self.assertTrue(policy.offer((544, 768), "half"))
+        self.assertFalse(policy.offer((512, 768), "half"))
+        self.assertTrue(policy.offer((512, 768), "half"))
+
+    def test_dtype_change_is_a_new_binding(self):
+        policy = GraphPolicy(stable_hits=1)
+        self.assertTrue(policy.offer((544, 768), "half"))
+        self.assertTrue(policy.offer((544, 768), "float"))
+
+    def test_budget_exhausts(self):
+        policy = GraphPolicy(stable_hits=1, max_captures=2)
+        for shape in ((544, 768), (512, 768)):
+            self.assertTrue(policy.offer(shape, "half"))
+        self.assertFalse(policy.offer((576, 768), "half"))
+        self.assertTrue(policy.exhausted)
+
+
+# ------------------------------------------------------------------ 假的 torch 面
+
+
+class _Device:
+    type = "cuda"
+
+
+class FakeTensor:
+    def __init__(self, shape, dtype="torch.float16"):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.device = _Device()
+
+
+class FakeRunner:
+    def __init__(self, backend, shape):
+        self.backend = backend
+        self.shape = shape
+
+    def run(self, x):
+        self.backend.replays.append(tuple(x.shape[2:]))
+        if self.backend.fail_replay:
+            raise RuntimeError("replay boom")
+        return ("graph-out", tuple(x.shape[2:]))
+
+
+class FakeBackend:
+    def __init__(self, fail_capture=False, fail_replay=False, accept=True):
+        self.fail_capture = fail_capture
+        self.fail_replay = fail_replay
+        self.accept = accept
+        self.captured = []
+        self.replays = []
+
+    def accepts(self, x):
+        return self.accept
+
+    def capture(self, shape, dtype):
+        if self.fail_capture:
+            raise RuntimeError("capture boom")
+        self.captured.append((tuple(shape), str(dtype)))
+        return FakeRunner(self, tuple(shape))
+
+
+class FakeNet:
+    def __init__(self):
+        self.eager = 0
+
+    def forward(self, x):
+        self.eager += 1
+        return ("eager-out", tuple(x.shape[2:]))
+
+
+class CudaGraphForwardTest(unittest.TestCase):
+    def _make(self, **kwargs):
+        net = FakeNet()
+        backend = FakeBackend(**kwargs)
+        failures = []
+        graph = CudaGraphForward(net, "cuda:0", backend=backend,
+                                 policy=GraphPolicy(stable_hits=2, max_captures=4),
+                                 on_fail=failures.append)
+        return net, backend, graph, failures
+
+    def test_first_frame_eager_second_frame_graph(self):
+        net, backend, graph, _ = self._make()
+        first = graph(FakeTensor((1, 3, 544, 768)))
+        self.assertEqual(first[0], "eager-out")
+        self.assertEqual(backend.captured, [])
+        second = graph(FakeTensor((1, 3, 544, 768)))
+        self.assertEqual(second[0], "graph-out")
+        self.assertEqual(backend.captured, [((544, 768), "torch.float16")])
+        self.assertEqual(backend.replays, [(544, 768)])
+        self.assertEqual(net.eager, 1)
+        self.assertTrue(graph.armed)
+
+    def test_shape_change_recaptures(self):
+        _, backend, graph, _ = self._make()
+        for _ in range(2):
+            graph(FakeTensor((1, 3, 544, 768)))
+        graph(FakeTensor((1, 3, 512, 768)))       # 换 arena：这一帧 eager
+        graph(FakeTensor((1, 3, 512, 768)))       # 同形状第二帧才重捕
+        self.assertEqual(backend.captured[-1], ((512, 768), "torch.float16"))
+        self.assertEqual(graph.bound_shape, (512, 768))
+        self.assertEqual(graph.captures, 2)
+
+    def test_capture_failure_falls_back_once(self):
+        net, backend, graph, failures = self._make(fail_capture=True)
+        out = graph(FakeTensor((1, 3, 544, 768)))
+        self.assertEqual(out[0], "eager-out")
+        out = graph(FakeTensor((1, 3, 544, 768)))
+        self.assertEqual(out[0], "eager-out")     # 已解除，不再尝试构图
+        self.assertFalse(graph.armed)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("构图失败", graph.error)
+        self.assertEqual(graph.fallbacks, 1)
+        self.assertEqual(backend.captured, [])
+
+    def test_replay_failure_returns_eager_and_disarms(self):
+        _, backend, graph, failures = self._make(fail_replay=True)
+        graph(FakeTensor((1, 3, 544, 768)))
+        out = graph(FakeTensor((1, 3, 544, 768)))
+        self.assertEqual(out[0], "eager-out")
+        self.assertFalse(graph.armed)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("replay", graph.error)
+
+    def test_shape_budget_exhausted(self):
+        net = FakeNet()
+        backend = FakeBackend()
+        failures = []
+        graph = CudaGraphForward(net, "cuda:0", backend=backend,
+                                 policy=GraphPolicy(stable_hits=1, max_captures=1),
+                                 on_fail=failures.append)
+        graph(FakeTensor((1, 3, 544, 768)))
+        graph(FakeTensor((1, 3, 512, 768)))       # 预算用完 → 解除
+        self.assertFalse(graph.armed)
+        self.assertIn("预算", graph.error)
+        self.assertEqual(len(failures), 1)
+
+    def test_backend_reject_stays_eager(self):
+        net, backend, graph, _ = self._make(accept=False)
+        for _ in range(4):
+            self.assertEqual(graph(FakeTensor((1, 3, 544, 768)))[0], "eager-out")
+        self.assertEqual(backend.captured, [])
+        self.assertTrue(graph.armed)
+
+    def test_status_shape(self):
+        _, _, graph, _ = self._make()
+        graph(FakeTensor((1, 3, 544, 768)))
+        graph(FakeTensor((1, 3, 544, 768)))
+        status = graph.status()
+        self.assertEqual(status["mode"], MODE_COMBO)
+        self.assertEqual(status["shape"], [544, 768])
+        self.assertEqual(status["captures"], 1)
+        self.assertTrue(status["armed"])
+        self.assertIsNone(status["error"])
+
+    def test_status_after_fallback(self):
+        _, _, graph, _ = self._make(fail_capture=True)
+        graph(FakeTensor((1, 3, 544, 768)))
+        graph(FakeTensor((1, 3, 544, 768)))
+        status = graph.status()
+        self.assertEqual(status["mode"], "fp32-eager(fallback)")
+        self.assertFalse(status["armed"])
+        self.assertIsNotNone(status["error"])
+
+
+class YoloConfigEnvTest(unittest.TestCase):
+    def test_env_matrix(self):
+        from tracker.yolo_tracker import YoloConfig
+
+        cases = [
+            ({}, (False, False)),
+            ({"LIE_YOLO_GRAPH": "1"}, (True, True)),
+            ({"LIE_YOLO_HALF": "1"}, (True, True)),
+            ({"LIE_YOLO_GRAPH": "0", "LIE_YOLO_HALF": "1"}, (False, False)),
+            ({"LIE_YOLO_GRAPH": "1", "LIE_YOLO_HALF": "0"}, (True, True)),
+        ]
+        for env, expected in cases:
+            with mock.patch.dict(os.environ, env, clear=True):
+                cfg = YoloConfig.from_env()
+                self.assertEqual((cfg.half, cfg.graph), expected, env)
+
+
+# ------------------------------------------------------------------ 诊断字段完整性
+
+LEGACY_IDENTITY_KEYS = {
+    "background_offset", "ellipse_ready", "decoy_ids", "decoy_motion_support",
+    "ellipse_fit_error", "mode", "prediction_only", "center_probe",
+    "recovery_confirmation", "point_motion_support", "box_ids", "hypotheses",
+}
+
+
+class _StubDetector:
+    device = "cuda:0"
+    half = True
+    imgsz = 768
+
+    def detect(self, image):  # pragma: no cover - 这条路径不该走到 YOLO
+        raise AssertionError("诊断测试不应调用 detect")
+
+    def inference_status(self):
+        return {"requested": "fp16+graph", "mode": MODE_COMBO, "half": True}
+
+
+class IdentityDiagnosticsTest(unittest.TestCase):
+    """首局实机 A/B 要对比 identity_diagnostics，所以它一个键都不能少。"""
+
+    def _tracker(self):
+        import numpy as np
+        from tracker.yolo_motion_tracker import YoloMotionTracker
+
+        tracker = YoloMotionTracker(detector=_StubDetector())
+        tracker.acquired = True
+        tracker.dialog_roi = (0, 0, 646, 432)
+        tracker._scale = 1.0
+        tracker.target_radius = 48.0
+        tracker.position = np.array([300.0, 200.0], np.float32)
+        tracker.box_size = np.array([124.8, 124.8], np.float32)
+        tracker.mode = "TRACK"
+        tracker._source_height = 432
+        return tracker
+
+    def test_track_branch_keeps_every_key(self):
+        import numpy as np
+
+        tracker = self._tracker()
+        tracker._white_finished = True   # 走束解码分支，而不是白色质心分支
+        solid = np.zeros((432, 646), np.float32)
+        solid[180:220, 280:320] = 0.5
+        residual = np.zeros((432, 646), np.float32)
+        residual[180:220, 280:320] = 30
+        dets = np.array([[280, 180, 320, 220, 0.9],
+                         [420, 300, 460, 340, 0.8],
+                         [100, 100, 140, 140, 0.7]], np.float32)
+        tracker._associate(dets, np.array([2.0, 0.8, 1.0], np.float32), residual,
+                           solid, 1 / 30, 1.5)
+        keys = set(tracker.identity_diagnostics)
+        self.assertTrue(LEGACY_IDENTITY_KEYS <= keys, LEGACY_IDENTITY_KEYS - keys)
+        self.assertEqual(tracker.identity_diagnostics["inference"]["mode"], MODE_COMBO)
+
+    def test_countdown_branch_also_records_inference(self):
+        import numpy as np
+
+        tracker = self._tracker()
+        tracker._white_finished = False
+        solid = np.zeros((432, 646), np.float32)
+        solid[180:220, 280:320] = 0.5
+        dets = np.array([[280, 180, 320, 220, 0.9]], np.float32)
+        tracker._associate(dets, None, None, solid, 1 / 30, 1.5)
+        self.assertIn("center_probe", tracker.identity_diagnostics)
+        self.assertEqual(tracker.identity_diagnostics["inference"]["mode"], MODE_COMBO)
+
+
+if __name__ == "__main__":
+    unittest.main()

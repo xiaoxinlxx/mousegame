@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-11-30（D-039）
+最后更新：2026-11-30（D-040）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +19,15 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-11-30，D-039）：fp16 的「1 px」验完了——典型只有 0.09 px，可以上「fp16+Graph」，但要按开关上。**
+- **本轮（2026-11-30，D-040）：fp16+Graph 已接进主链路，默认关、`LIE_YOLO_GRAPH=1` 开。**
+  - 新 `tracker/yolo_graph.py`（`resolve_mode` / `GraphPolicy` / `CudaGraphForward` / letterbox+NMS），改 `YoloShapeDetector`（`YoloConfig.graph`、缓存键带精度档、`detect` 两条实现、`_rebuild_fp32`、`inference_status`）、`identity_diagnostics`（新增 `inference`）、`runtime_identity`（`execution.inference`）、`local_model.forget`、两个离线工具加 `--graph`。**默认 fp32 `predict` 一行未改。**
+  - **开关只有两态**：`LIE_YOLO_GRAPH=1` → fp16+Graph；`LIE_YOLO_HALF=1` → 自动升级成组合；`LIE_YOLO_GRAPH=0` → 强制 fp32。**「fp16 eager」这一档已从代码里删掉**（D-038 证过是负优化）。
+  - **必须知道的实现前提**：`BasePredictor.setup_model` 每帧 `deepcopy(model)`，所以**不能**替换 `forward` 挂图。组合路径自己复刻 `predict` 的 letterbox + NMS（D-038 验过 fp32 0.0001 px），`predict` 只作为默认/回退路径。也正因如此，整帧省的 8.6 ms 里有一部分是「跳过 predict 的每帧包装」，不全是图。
+  - **实测**：整帧 `_track` 32.22 → **23.62 ms**（−26.7%）；单次 `detect` 15.06 → **10.89 ms**；900 帧整链精度与 D-039 的 fp16 同构（**目标点 p90 0.000 / max 0.250 px**、真身选中 0 分歧、框数 899/900 仍是那个 `conf=0.1508` 的贴线框）。
+  - **保护机制**：同形状连续 2 帧才捕图（避开 96×96 校验探针）→ 换 arena 释放旧图重捕（4 次封顶）→ 构图/replay/预算异常时**本帧 eager 出框**（实测 26.3 ms、框数正确）+ **下一帧重建 fp32**（221 ms）+ `error` 落盘；非 CUDA / grad / batch>1 直接 eager。一次性构图 **61–71 ms**（开局第 2 帧），显存 **+72 MiB**。
+  - **接手第一步**：让用户开 `LIE_YOLO_GRAPH=1` 打一局，看三件事——① 日志 `stage_ms["yolo"]` 是否从 ~18.3 掉到 ~11–12（若只掉 4 ms，说明 predict 包装那部分在真机被别的线程盖住了）；② 会话 `runtime.execution.inference` 是否 `fp16-graph`、逐帧 `identity_diagnostics.inference.graph.fallbacks` 是否为 0；③ 首帧 `identity_diagnostics` 的 12 个老键是否与 fp32 局同构（别只看新加的 `inference`）。异常就 `LIE_YOLO_GRAPH=0` 一键回退。
+  - 已知未验：身份层 A/B（素材仍只到倒计时）、capture 的 70 ms 抖动（落在倒计时阶段，理论无害）。
+- **上一轮（2026-11-30，D-039）：fp16 的「1 px」验完了——典型只有 0.09 px，可以上「fp16+Graph」，但要按开关上。**
   - 新工具 `tools/compare_yolo_precision.py`（`run` / `compare` / `survey` / `compare-survey`），**没动主链路**。跑法：
     `run --json a.json`、`run --half --json b.json`、`compare a.json b.json`、`survey --count 320`、`compare-survey`。
     **必须两个独立进程**：`predict(half=True)` 会改模型内部状态，同进程连着跑会让「fp32 参照」失真。

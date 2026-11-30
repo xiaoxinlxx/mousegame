@@ -1204,3 +1204,63 @@ D-036 说「`imgsz=768` 固定、letterbox 到同一张量」。**测下来是�
 - 新 `tools/compare_yolo_precision.py`：`run`（整链回放，逐帧记框/选中/证据/目标点）、`compare`（框层+身份层+目标点，含诱饵星座重放与抖动对照）、`survey` / `compare-survey`（真实帧框级普查）。中文路径用 `np.fromfile + cv2.imdecode`（`cv2.imread` 读不了）。
 - 新 `tests/test_compare_yolo_precision.py` 26 项（分位数、系统/随机分解、尺度拟合、一对一框匹配与 gate、id 双射、4/5 列记录兼容、各判定边界）；回归 **214 项全绿**，`py_compile` 通过。
 - 产物：`outputs/yolo_precision_{fp32,fp16}.json`、`outputs/yolo_precision_compare.json`、`outputs/yolo_box_{fp32,fp16}.json`、`outputs/yolo_box_compare.json`。
+
+## D-040：fp16+Graph 接入主链路（默认关，`LIE_YOLO_GRAPH=1` 开）——单帧 32.2 → 23.6 ms，精度与 D-039 一致；「半精度单独开」这一档已从代码里删掉
+
+**结论**：「FP16 + CUDA Graph」作为组合路径接进 `YoloShapeDetector.detect`，默认仍是 fp32 `predict`（一行未改）。开关只有两态：**fp32** 与 **fp16+Graph**；`LIE_YOLO_HALF=1` 会被自动升级成组合（单独半精度是负优化，D-038 已证），`LIE_YOLO_GRAPH=0` 显式回 fp32。离线实测：整帧 `_track` **32.22 → 23.62 ms（−8.60 ms，−26.7%）**；单次 `detect` p50 **15.06 → 10.89 ms**；整链精度与 D-039 的 fp16 结果同构（**目标点 p90 0.000 / max 0.250 px**，真身选中 0 分歧）。图的最大风险面（形状、异常、显存）都用离线手段收口了，但**实机 yolo 段增益与身份层 A/B 还没验**。
+
+### 一、一个绕不过去的前提：不能替换 `forward` 挂图
+`BasePredictor.setup_model` 第一行是 `model = deepcopy(model)`——每次 `predict` 都在**新实例**上跑。把 CUDA Graph 捕在 `model.model.forward` 上，下一帧 predictor 用的已经是另一个对象：图里记录的权重指针指向被丢弃的实例（图 replay 会读到已释放/复用的显存），等于埋雷。所以组合路径**不复用 `predict`**，而是自己复刻它的预处理/后处理：
+`LetterBoxer`（`auto=True, scale_fill=False, stride=32`）→ `to_tensor`（BGR→RGB、`/255`、half）→ 图/`forward` → `non_max_suppression`（`conf=0.15, iou=0.6, max_det=300`）→ `scale_boxes(ratio_pad=...)`。
+这条复刻 D-038 已经验过：eager vs predict **fp32 0.0001 px、框数 40/40 相同**；本轮整链对比又验证了一次（见三）。
+
+**因此本轮省下的 ms 不只属于 CUDA Graph**：`predict` 每帧的 `deepcopy`、`AutoBackend` 组装、`Results` 对象都不再发生。两个口径分开记：
+| 口径 | fp32 | fp16+Graph | 差 |
+| --- | --- | --- | --- |
+| 单次 `detect`（646×432 真实帧，2 个框） | 15.06 ms | 10.89 ms | **−4.18 ms（−28%）** |
+| 整帧 `_track`（`profile_tracker_frame --yolo`，40 帧） | 32.22 ms | 23.62 ms | **−8.60 ms（−26.7%，31.0 → 42.3 fps 上限）** |
+
+整帧的差额里有相当一部分是「跳过 predict 的每帧包装」，不全是图。真机要看日志里的 `stage_ms["yolo"]`（它只包 `detect`，口径最干净）。
+
+### 二、精度：与 D-039 的 fp16 完全同构
+`cycle_00065.avi` 900 帧（132 帧初始化），fp32 vs 组合：
+| 指标 | 结果 |
+| --- | --- |
+| 框数不一致 | **1 / 900**：仍是第 107 帧那个 `conf=0.1508`（阈值 0.15）的贴线框，选中框未变 |
+| 框中心 Δ | p50 **0.114** / p90 0.271 / max 0.853 px（D-039 fp16 是 0.089 / 0.241 / 1.134） |
+| 真身选中框 | **分歧 0 / 132**；Δ p50 0.131 / max 0.853 |
+| `ratios`（诱饵判据） | 逐框 |Δ| p90 0.0070；**argmax 0/132 分歧** |
+| 白色占比 | |Δ| **0.0000**；argmax 0/132 分歧 |
+| **目标点** | **p50 0.000 / p90 0.000 / max 0.250 px**；可用性 132/132 |
+| 模式 / 诱饵 id | 模式不一致 0 帧；id 双射无冲突 |
+
+差异全部落在 fp16 的舍入上，比 D-039 略大一点点（p50 0.114 vs 0.089），来源是自建预处理路径与 `predict` 的 letterbox 在极少数帧差一个像素行——量级不变，仍在 2.7 px 预算的 **+0.2%** 内。
+
+### 三、保护机制（都已离线验证）
+- **形状绑定**：同一 `(H, W, dtype)` 连续出现 2 帧才捕图（避开 `local_model` 校验用的 96×96 探针）；形状变化 → 释放旧图并重捕；累计捕图 **4 次**封顶。`rect=True` 下是 512×768（750×500）或 544×768（646×432），图不接受别的形状，`copy_` 前会显式比对。
+- **异常回退**：构图失败 / replay 抛错 / 预算超限 → **本帧立刻用 eager forward 出结果**（不掉帧），标记 `_pending_fp32`，**下一帧重建 fp32 模型**回到 `predict` 原路径。实测注入 `replay` 异常：故障帧 **26.3 ms** 正常出 2 个框；下一帧 **221 ms** 完成 fp32 重建（模型缓存未命中；命中时更快）；之后 `inference_status()` 为 `fp32-eager` 且带 `error`。回退前后中心差 0.185 / 0.334 px——纯 fp32/fp16 舍入，不是错位。
+- **非 CUDA / grad 开启 / batch>1 / dtype 不符**：直接走 eager，不碰图。
+- **一次性成本**：`capture_ms` 实测 **61–71 ms**（3 次 warmup + 两次 `synchronize` + 捕获本身 12–14 ms），发生在开局第 2 帧；之后每帧稳定在 10–12 ms。
+- **显存**（RTX 2060 6 GiB）：模型 68 MiB alloc / 128 reserved；捕图后 **140 / 196**，即图占 **+72 MiB alloc（+68 reserved）**，跑 20 帧不涨。
+
+### 四、踩到的四个坑
+1. **缓存键必须带精度档**：组合会 `model.half()` 原地改权重，键若仍是 `(weights, device)`，同进程后建的 fp32 检测器会拿到半精度权重。改成 `(weights, device, fp16|fp32)`，并把 `local_model.py` 里按旧键 `pop` 的清理逻辑换成 `YoloShapeDetector.forget()`。
+2. **组合路径要自己 `to(device)`**：`predict` 用 deepcopy 上 GPU，原实例还在 CPU；直接用 `model.model(x)` 必须显式 `half().to(device).eval()`。
+3. **`half=True` 每帧打弃用警告**（ultralytics 8.4 改叫 `quantize`）。按 `DEFAULT_CFG_DICT` 里有没有 `quantize` 探测一次，用 `{"quantize": 16}` 代替——30 fps 下这是「日志刷屏」级别的问题。
+4. **诊断字段要容错**：`identity_diagnostics` 里加了 `inference` 后，测试桩检测器没有 `inference_status()`，回归立刻抓出 3 个 error。改成 `getattr` + try/except，桩/未加载模型时给 `{'mode': 'unknown'}`，**诊断字段绝不能让跟踪中断**。
+
+### 五、`identity_diagnostics` 与日志
+- 逐帧 `identity_diagnostics` 新增 `inference`（`requested` / `mode` / `half` / `graph{mode,armed,shape,captures,capture_ms,fallbacks,error}`），**原有 12 个键一字未动**；单测锁死「TRACK 分支 12 键 + inference」与「COUNTDOWN 分支也带 inference」。
+- 会话元数据 `runtime.execution.inference` 记开局档位（`runtime_identity`），配合逐帧字段可以判断「这局到底跑没跑图、跑到第几帧开始跑、有没有中途回退」。
+- 离线整链（`track_video` + `LIE_YOLO_GRAPH=1`）实跑确认：132 帧全部带 `inference`，`shape=[512,768]`、`captures=1`、`fallbacks=0`。
+
+### 六、开关与实装范围
+- `LIE_YOLO_GRAPH=1` → fp16+Graph（推荐）；`LIE_YOLO_HALF=1` → 等价（自动升级）；`LIE_YOLO_GRAPH=0` → 强制 fp32（即使写了 HALF=1）；两个都不写 → fp32（默认，与历史完全一致）。
+- 新 `tracker/yolo_graph.py`（开关解析 / `GraphPolicy` / `CudaGraphForward`（backend 可注入）/ letterbox+NMS）；改 `tracker/yolo_tracker.py`（`YoloConfig.graph`、缓存键、`detect` 两路、`_rebuild_fp32`、`inference_status`）、`tracker/yolo_motion_tracker.py`（诊断 + 容错）、`tools/local_model.py`（`forget`）、`tools/runtime_identity.py`（`execution.inference`）、`tools/compare_yolo_precision.py` / `tools/profile_tracker_frame.py`（`--graph`）。
+- 新 `tests/test_yolo_graph.py` 22 项；回归 **236 项全绿**，`py_compile` / `node --check` 通过。
+- 产物：`outputs/yolo_precision_graph.json`、`outputs/yolo_precision_graph_compare.json`。
+
+### 七、还没验的（别当成已完成）
+- **实机增益**：离线整帧省 8.6 ms，但那是 `profile_tracker_frame` 的合成帧；真机 `stage_ms["yolo"]` 是否从 18.3 掉到 ~11–12、`total` 是否从 33.4 到 29，要首局日志确认。若只有 4 ms 左右，说明 `predict` 包装那部分在真机上本来就被别的线程盖住了。
+- **身份层 A/B**：素材仍只到倒计时，`MotionDecoder`/`MotionRanker` 没被这段验到（同 D-039）。
+- **capture 的 70 ms 抖动**：落在开局第 2 帧，目前认为无害（倒计时阶段、无点击），但没有实机确认过。

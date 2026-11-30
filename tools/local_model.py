@@ -54,8 +54,8 @@ class LocalModelSelection:
         except Exception:
             old=self.detector
             if old is None or (old.weights,old.device)!=(detector.weights,detector.device):
-                with YoloShapeDetector._lock:
-                    YoloShapeDetector._models.pop((str(detector.weights.resolve()),detector.device),None)
+                # 缓存键含精度档，直接按 (权重, 设备) 清掉所有档位
+                YoloShapeDetector.forget(detector.weights,detector.device)
             raise
         return detector
 
