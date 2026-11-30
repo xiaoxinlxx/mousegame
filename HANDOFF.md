@@ -11,6 +11,13 @@
 6. 阅读 `tools/input_controller.py` 的 `MouseFollower`，再读 `tools/motion_backends.py` 的 `BezierMotion`、`ABCurvesMotion`；需要排查网页配置时看 `tools/web_gui_server.py` 的设置面板和 `/api/settings`。
 7. 需要了解更早工作时，再读 `.workbuddy/memory/2026-11-05.md` 与 `2026-11-25.md`。
 
+## 代码托管
+- 仓库：<https://github.com/xiaoxinlxx/mousegame>（`main` 分支，**公开**）。
+- 只入库：代码（`tracker/` `tools/` `tests/` `third_party/`）、文档（`*.md`）、记忆（`.workbuddy/memory/`）、轻量日志与产物（`outputs/human/*.json|jsonl`、`outputs/*.metrics.json|html`、`web_settings.json`）。
+- 不入库：`分类/`（14 GB 数据集）、`train/`、`models/`、`weights/`、`outputs/sessions/`、`*.avi|mp4|pt|onnx`。改 `.gitignore` 前先想清楚体积；单文件不要超过 50 MB。
+- 推送需要系统代理（`http.proxy=127.0.0.1:7897`，已写进 `.git/config`）；沙箱内无法直连，必须在允许外网的条件下执行，或由用户双击 `同步到GitHub.cmd`。
+- 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
+
 ## 当前状态
 - **本轮（2026-11-30，D-034）：又两局测谎，是「纯追踪」样本——画像不能重算，但量出了跟随器的节奏差距。**
   - 两局各 4 次点击**全是 UI 点击**（开局原地 + 结尾 (1272,1063)），`clicks_used=0`，`human_profile.json` **不要**重算。
