@@ -58,6 +58,41 @@ class MotionTelemetryTest(unittest.TestCase):
         self.assertIsNone(rec["target_point"])
         self.assertIsNone(rec["cursor_point"])
         self.assertEqual(rec["infer_ms"], 8.0)
+        # 没提交目标的帧（COUNTDOWN / COAST / LOST）参数必须是空 dict 而不是缺键，
+        # 否则下游按 `frame["motion"]["motion_params"]` 取值会 KeyError。
+        self.assertEqual(rec["motion_params"], {})
+
+    def test_motion_params_are_snapshotted(self):
+        """D-041：节拍/停顿配置必须能在日志里读出来，且是当帧的值快照。"""
+        tel = MotionTelemetry(enabled=True)
+        params = {
+            "speed": 1.8,
+            "output_hz": 250.0,
+            "pause": {"enabled": True, "rate_hz": 0.4, "p50_ms": 60.0,
+                      "sigma": 0.73, "max_err_px": 25.0},
+        }
+        tel.begin_frame(10.0)
+        tel.mark_target_submitted((5, 6), "bezier", params, ts=10.01)
+        rec = tel.close_frame()
+
+        self.assertEqual(rec["motion_params"]["speed"], 1.8)
+        self.assertEqual(rec["motion_params"]["output_hz"], 250.0)
+        self.assertEqual(rec["motion_params"]["pause"]["rate_hz"], 0.4)
+        self.assertEqual(rec["motion_params"]["pause"]["max_err_px"], 25.0)
+
+        # 落盘后改调用方的参数（含嵌套 pause），不能污染已记录的帧。
+        params["output_hz"] = 120.0
+        params["pause"]["enabled"] = False
+        self.assertEqual(rec["motion_params"]["output_hz"], 250.0)
+        self.assertTrue(rec["motion_params"]["pause"]["enabled"])
+
+    def test_motion_params_none_is_empty(self):
+        tel = MotionTelemetry(enabled=True)
+        tel.begin_frame(1.0)
+        tel.mark_target_submitted((1, 2), "instant", None, ts=1.005)
+        rec = tel.close_frame()
+        self.assertEqual(rec["motion_params"], {})
+        self.assertEqual(rec["motion_backend"], "instant")
 
     def test_close_without_begin_returns_none(self):
         tel = MotionTelemetry(enabled=True)

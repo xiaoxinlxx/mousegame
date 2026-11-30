@@ -1264,3 +1264,46 @@ D-036 说「`imgsz=768` 固定、letterbox 到同一张量」。**测下来是�
 - **实机增益**：离线整帧省 8.6 ms，但那是 `profile_tracker_frame` 的合成帧；真机 `stage_ms["yolo"]` 是否从 18.3 掉到 ~11–12、`total` 是否从 33.4 到 29，要首局日志确认。若只有 4 ms 左右，说明 `predict` 包装那部分在真机上本来就被别的线程盖住了。
 - **身份层 A/B**：素材仍只到倒计时，`MotionDecoder`/`MotionRanker` 没被这段验到（同 D-039）。
 - **capture 的 70 ms 抖动**：落在开局第 2 帧，目前认为无害（倒计时阶段、无点击），但没有实机确认过。
+
+## D-041：`motion_params` 埋点一直在——上轮「日志盲区」是我取样取错了；补 5 项测试锁死 `output_hz`/`pause`，并修了快照的嵌套拷贝
+
+**结论**：上一轮（19:31/19:32 复盘）写「`motion.motion_params` 是 `{}`、`output_hz`/`pause` 日志查不到」是**错的**。埋点在 `MouseFollower.update_position` 的两条提交路径（拟人 `submitted` 与关拟人的 `instant`）上**早就传了 `_motion_params()`**，本轮实测 19:32 局 **236/313 帧有值**。真正的缺口只是「没有测试锁住这两个字段」，本轮补上；顺带修了一个快照拷贝语义问题。**主链路（控鼠/追踪）一行未改。**
+
+### 一、误判怎么来的
+我取的是每局**最后一帧**的 `motion_params`。局末几帧是 `COAST`/`LOST`，`update_position` 没被调用（或目标未变提前 return），该帧当然没有参数——`begin_frame` 初始化的就是 `{}`。按帧统计才对：
+
+| 局 | 有 `motion_params` 的帧 | 说明 |
+| --- | --- | --- |
+| 19:31 | 230 帧 `target_submit_ts` 非空 / 245 完整帧 | 缺的十几帧是局末 COAST/LOST |
+| 19:32 | **236 / 313**（`target_point`、`motion_backend` 同数） | 77 帧是 COUNTDOWN 未提交 + 局末 |
+
+**口径要写进脑子**：`motion_params` 只在「真正提交目标」的帧非空；未提交帧是 `{}`（键在，不是缺键）。**别拿末帧当代表。**
+
+### 二、实机日志里现在能读到什么（19:32 局实际值）
+```json
+{"speed":1.8,"humanized":true,"abcurves_pixels_per_count":4.0,"abcurves_time_rate":1.0,
+ "abcurves_catchup_gain":5.0,"feedforward":true,"feedforward_lead_ms":20.0,"error_tier":false,
+ "coast_ms":100.0,"bezier_settle_px":4.5,"bezier_hold_px":[2.0,4.0,150.0],
+ "target_smooth_ms":40.0,"bezier_profile":"human_profile.json",
+ "output_hz":250.0,
+ "pause":{"enabled":true,"rate_hz":0.4,"p50_ms":60.0,"sigma":0.73,"max_err_px":25.0}}
+```
+**副产品**：这份快照直接证明 **D-035 的两项默认档在实机确实生效了**——250 Hz 输出、停—动节奏 0.4 次/秒 × 60 ms。之前只能靠网页状态行或用户口述，现在日志可查。
+
+### 三、唯一的实改动：快照的嵌套拷贝
+`MotionTelemetry.mark_target_submitted` 原来 `self._current["motion_params"] = dict(params or {})`。浅拷贝意味着记录里的 `pause` 与调用方**共享同一个子 dict**：只要有人复用/改写那个 dict，已经落盘的帧会跟着变。
+改成「浅拷贝 + 复制一层 `pause`」（~0.3 µs/次，每帧最多一次）。只多一层，不做 `deepcopy`——`motion_params` 只有 `pause` 一个嵌套结构，`bezier_hold_px` 是 list 但每次都由 `_bezier_hold()` 新建，无共享风险。
+**边界**：这是埋点内部实现，不参与任何控制决策；`SCHEMA_VERSION` 不变（字段与含义都没变）。
+
+### 四、测试（回归 241 项全绿）
+`tests/test_output_pacing.py` → `MotionParamsTelemetryTest` 3 项：
+1. `_motion_params()` 快照含 `output_hz` 与 `pause` 的 5 个键；
+2. 快照跟随设置变化（120 Hz / 停用 / 1.5 Hz / 80 ms / 12 px 都逐项对）；
+3. **端到端**：桩掉 `GetClientRect`/`ClientToScreen`/`IsWindow`/`IsIconic` 后调 `update_position`，`close_frame()` 的记录必须 `motion_params` 非空、`output_hz=250`、`pause.enabled=true`，且**字段集与 `_motion_params()` 完全一致**（防两处漂移）。
+
+`tests/test_motion_telemetry.py` 新增 2 项：
+4. 快照隔离：落盘后改调用方的 `output_hz` 与 `pause.enabled`，已记录的帧不变（这条在改浅拷贝前会失败）；
+5. 无参数提交（`params=None`）落 `{}`，且 `motion_backend` 仍记录——保证下游按 `frame["motion"]["motion_params"]` 取值不会 KeyError。
+
+### 五、对下一步 A/B 的意义
+以后判断「250 Hz / 停顿是否真的开着」不用问人也不用看网页：直接读任意一帧的 `motion.motion_params.output_hz` 与 `.pause.enabled`。与 fp16+Graph 的 A/B 一起做时，`stage_ms` 看推理、`motion_params` 看手感配置，两件事不会混在一起。

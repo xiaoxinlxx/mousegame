@@ -97,17 +97,26 @@ class MotionTelemetry:
 
     def mark_target_submitted(self, target, backend: str, params: dict | None = None,
                               ts: float | None = None) -> None:
-        """由 MouseFollower 在目标真正放入 pending_target 后调用。"""
+        """由 MouseFollower 在目标真正放入 pending_target 后调用。
+
+        `params` 按「值快照」存：浅拷贝不够——`pause` 是嵌套 dict，若与调用方
+        共享，后续再改参数会把已经落盘的帧一起改掉。这里只多复制一层，成本
+        ~0.3 µs（每帧一次），换来「日志里的配置就是当帧真实生效的配置」。
+        """
         if not self.enabled:
             return
         now = time.perf_counter() if ts is None else float(ts)
+        snapshot = dict(params or {})
+        nested = snapshot.get("pause")
+        if isinstance(nested, dict):
+            snapshot["pause"] = dict(nested)
         with self._lock:
             self._last_submit_ts = now
             if self._current is not None:
                 self._current["target_submit_ts"] = now
                 self._current["target_point"] = [float(target[0]), float(target[1])] if target else None
                 self._current["motion_backend"] = str(backend)
-                self._current["motion_params"] = dict(params or {})
+                self._current["motion_params"] = snapshot
 
     # ---- 鼠标工作线程 ------------------------------------------------
     def note_cursor_write(self, point, backend: str, ts: float | None = None) -> None:

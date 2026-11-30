@@ -3,10 +3,16 @@
 最后更新：2026-11-30
 
 ## 已完成
-### 本次：19:31 / 19:32 两局实机是 **fp32 基线**（开关没开），且整机比 17:25 慢 1.5×，不能当基准
+### 本次：`motion_params` 埋点本来就有（上轮取样取错了），补 5 项测试锁死 + 修快照拷贝（D-041）
+- **订正**：上一轮说「日志盲区、`motion_params` 是 `{}`」是**错的**——我取的是每局最后一帧，而末尾几帧是 COAST/LOST 没有提交目标。实测 19:32 局 **236/313 帧有值**，含 `output_hz: 250.0` 与 `pause{enabled,rate_hz,p50_ms,sigma,max_err_px}`。埋点在 `update_position` 的两条路径（`submitted` 与 `instant`）上**早就传了 `_motion_params()`**，本轮**没有为此改一行主链路**。
+- **口径写清**：`motion_params` 只在「真正提交目标」的帧非空；COUNTDOWN/COAST/LOST 帧是 `{}`（键仍在，不是缺键）。以后别拿末帧当代表。
+- **唯一的实改动**：`MotionTelemetry.mark_target_submitted` 的快照从浅拷贝改成「浅拷贝 + 复制一层嵌套 `pause`」。原来 `dict(params)` 与调用方共享 `pause` 子 dict，改动参数会污染已落盘的帧。成本 ~0.3 µs/次，只影响埋点内部，**不碰控鼠与追踪**。
+- **测试**：`tests/test_output_pacing.py` 新增 `MotionParamsTelemetryTest` 3 项（快照含 `output_hz`+`pause` 全键、跟随设置、`update_position` 端到端非空且字段集与 `_motion_params()` 一致）；`tests/test_motion_telemetry.py` 新增 2 项（快照隔离、无目标帧为 `{}` 且不缺键）。回归 **241 项全绿**，`py_compile` / `node --check` 通过。
+
+### 上次：19:31 / 19:32 两局实机是 **fp32 基线**（开关没开），且整机比 17:25 慢 1.5×，不能当基准
 - `runtime.execution.inference` = `{"requested":"fp32","mode":"fp32-eager","graph":null}`：两局同一进程（9568）连跑，**环境变量没生效**。`启动网页端.cmd` 里当时只有被注释的 `LIE_YOLO_HALF`、**没有 `LIE_YOLO_GRAPH` 写法** → 已补上注释开关（含回退说明）。
 - **全阶段同步变慢**：`total` 35.27 → 53.09 / 51.64 ms；`yolo` 19.05 → 27.13 / 27.15；`reg` 7.62 → 11.93 / 11.37；`assoc` 5.10 → 9.04 / 8.23；连纯 CPU 的 `guard` 1.40 → 2.39 / 2.29（**+70%**），`cpu`(TSC) 32.81 → 48.63（**1.48×**），`wait` 占比仍 8%（不是抢 GIL）。离线同代码 `profile_tracker_frame --yolo` = **25.34 ms**、`detect` p50 **14.16 ms**（D-040 记 15.06）→ **不是代码回归，是整机状态**。所以这两局的 18.7 / 19.2 fps 不能用来评估 D-040 收益；A/B 必须**同一时段交替跑**。
-- **日志盲区**：`motion.motion_params` 实机是 `{}`（`_motion_params()` 没进 telemetry），`output_hz` / `pause` 到底开没开**日志查不到**；250 Hz 与停顿节奏的 A/B 目前只能靠网页状态行。与「会话日志记 `streamer_count`」是同一类缺口。
+- **日志盲区（已订正，见上一条）**：当时判成「`motion_params` 是 `{}`、`output_hz`/`pause` 查不到」是**取样错误**——埋点其实一直都有，只是我取了末帧。真正的缺口只是「没有测试锁住这两个字段」，本轮已补。
 - 质量面正常：`false_lock` 空、`warnings` 空；候选框 14.65 / 14.89（17:25 是 14.45）；目标点帧间步长 p50 4.76 / 3.31 px（17:25 4.21）。
 
 ### 上次：fp16+Graph 接入主链路（默认关，`LIE_YOLO_GRAPH=1` 开）——整帧 32.2 → 23.6 ms，精度与 D-039 同构（D-040）

@@ -190,5 +190,79 @@ def _stub_motion(target=(102.0, 100.0), x: float = 100.0, y: float = 100.0):
     return m
 
 
+class MotionParamsTelemetryTest(SettingsCase):
+    """D-041：会话日志里的 `motion.motion_params` 必须能看出节拍与停顿的真实配置。
+
+    背景：250 Hz 与停—动节奏都是「只影响手感、不影响 stage_ms」的改动，
+    离线耗时对比看不出来。唯一的判据是日志里这两个字段，所以必须锁死。
+    """
+
+    def _stub_window(self):
+        """把窗口相关 Win32 调用换成常量；返回恢复函数。"""
+        originals = (input_controller.u32.GetClientRect, input_controller.u32.ClientToScreen,
+                     input_controller.u32.IsWindow, input_controller.u32.IsIconic)
+
+        def fake_rect(hwnd, rect):
+            value = ctypes.cast(rect, ctypes.POINTER(wintypes.RECT)).contents
+            value.left, value.top, value.right, value.bottom = 0, 0, 1000, 800
+            return 1
+
+        def fake_convert(hwnd, point):
+            value = ctypes.cast(point, ctypes.POINTER(wintypes.POINT)).contents
+            value.x += 100
+            value.y += 50
+            return 1
+
+        input_controller.u32.GetClientRect = fake_rect
+        input_controller.u32.ClientToScreen = fake_convert
+        input_controller.u32.IsWindow = lambda hwnd: 1
+        input_controller.u32.IsIconic = lambda hwnd: 0
+
+        def restore():
+            (input_controller.u32.GetClientRect, input_controller.u32.ClientToScreen,
+             input_controller.u32.IsWindow, input_controller.u32.IsIconic) = originals
+
+        return restore
+
+    def test_snapshot_has_pacing_keys(self) -> None:
+        snap = self.follower._motion_params()
+        self.assertIn("output_hz", snap)
+        self.assertAlmostEqual(snap["output_hz"], input_controller.DEFAULT_OUTPUT_HZ, places=3)
+        self.assertIn("pause", snap)
+        for key in ("enabled", "rate_hz", "p50_ms", "sigma", "max_err_px"):
+            self.assertIn(key, snap["pause"])
+
+    def test_snapshot_follows_settings(self) -> None:
+        self.settings.save({"mouse_output_hz": 120, "mouse_pause_enabled": False,
+                            "mouse_pause_rate_hz": 1.5, "mouse_pause_ms": 80.0,
+                            "mouse_pause_max_err_px": 12.0})
+        snap = self.follower._motion_params()
+        self.assertAlmostEqual(snap["output_hz"], 120.0, places=3)
+        self.assertFalse(snap["pause"]["enabled"])
+        self.assertAlmostEqual(snap["pause"]["rate_hz"], 1.5, places=3)
+        self.assertAlmostEqual(snap["pause"]["p50_ms"], 80.0, places=3)
+        self.assertAlmostEqual(snap["pause"]["max_err_px"], 12.0, places=3)
+
+    def test_update_position_records_params(self) -> None:
+        """端到端：真正提交目标的那一帧，telemetry 记录里必须带非空参数。"""
+        restore = self._stub_window()
+        try:
+            self.follower.reset_for_new_game()
+            self.follower.telemetry.begin_frame(100.0)
+            self.assertTrue(self.follower.update_position(123, 500.0, 400.0, 1000, 800))
+            rec = self.follower.telemetry.close_frame()
+        finally:
+            restore()
+
+        self.assertIsNotNone(rec)
+        self.assertIsNotNone(rec["target_submit_ts"])
+        params = rec["motion_params"]
+        self.assertTrue(params, "提交目标的帧不应是空参数")
+        self.assertAlmostEqual(params["output_hz"], input_controller.DEFAULT_OUTPUT_HZ, places=3)
+        self.assertTrue(params["pause"]["enabled"])
+        # 与 `_motion_params()` 同源：字段集合必须一致，避免两处漂移。
+        self.assertEqual(set(params), set(self.follower._motion_params()))
+
+
 if __name__ == "__main__":
     unittest.main()

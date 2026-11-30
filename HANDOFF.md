@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-11-30（D-040）
+最后更新：2026-11-30（D-041）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +19,13 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-11-30，D-040）：fp16+Graph 已接进主链路，默认关、`LIE_YOLO_GRAPH=1` 开。**
+- **本轮（2026-11-30，D-041）：`motion_params` 埋点一直在，上轮「日志盲区」是取样取错（末帧）；补测试锁死 + 修快照拷贝。**
+  - 事实：`MouseFollower.update_position` 的两条提交路径早就传 `_motion_params()`，19:32 局 **236/313 帧有值**（含 `output_hz: 250.0`、`pause{...}`）。**主链路一行未改。**
+  - **读日志的口径**：`motion.motion_params` 只在「真正提交目标」的帧非空；COUNTDOWN/COAST/LOST 帧是 `{}`（键在，不缺）。**别拿每局末帧当代表**——上一轮就是这么错判的。
+  - 唯一实改动：`MotionTelemetry.mark_target_submitted` 的 `pause` 子 dict 由共享改成复制一层（防污染已落盘帧）。
+  - 测试：`test_output_pacing.MotionParamsTelemetryTest` 3 项（含 `update_position` 端到端）、`test_motion_telemetry` 2 项；回归 **241 项全绿**。
+  - **对 A/B 的意义**：以后确认「250 Hz / 停顿是否生效」直接读 `motion_params.output_hz` / `.pause.enabled`，不用问人。
+- **上轮（2026-11-30，D-040）：fp16+Graph 已接进主链路，默认关、`LIE_YOLO_GRAPH=1` 开。**
   - 新 `tracker/yolo_graph.py`（`resolve_mode` / `GraphPolicy` / `CudaGraphForward` / letterbox+NMS），改 `YoloShapeDetector`（`YoloConfig.graph`、缓存键带精度档、`detect` 两条实现、`_rebuild_fp32`、`inference_status`）、`identity_diagnostics`（新增 `inference`）、`runtime_identity`（`execution.inference`）、`local_model.forget`、两个离线工具加 `--graph`。**默认 fp32 `predict` 一行未改。**
   - **开关只有两态**：`LIE_YOLO_GRAPH=1` → fp16+Graph；`LIE_YOLO_HALF=1` → 自动升级成组合；`LIE_YOLO_GRAPH=0` → 强制 fp32。**「fp16 eager」这一档已从代码里删掉**（D-038 证过是负优化）。
   - **必须知道的实现前提**：`BasePredictor.setup_model` 每帧 `deepcopy(model)`，所以**不能**替换 `forward` 挂图。组合路径自己复刻 `predict` 的 letterbox + NMS（D-038 验过 fp32 0.0001 px），`predict` 只作为默认/回退路径。也正因如此，整帧省的 8.6 ms 里有一部分是「跳过 predict 的每帧包装」，不全是图。
