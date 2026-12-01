@@ -11,13 +11,18 @@
     2. 组合路径的 `fallbacks` 只统计异常/构图失败，不统计「输出是垃圾」。
 """
 
+import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 from tools.profile_tracker_frame import StubDetector, activate, draw_target, make_window
 from tracker.yolo_motion_tracker import YoloMotionTracker
-from tracker.yolo_tracker import MIN_UNUSABLE_FRAMES, usable_dets
+from tracker.yolo_tracker import (DIAG_MAX_DUMPS, MIN_UNUSABLE_FRAMES, _pred_stats,
+                                 usable_dets)
 
 ROI = (584, 400, 751, 501)
 W, H = ROI[2], ROI[3]
@@ -82,6 +87,10 @@ class DetectorAuditTest(unittest.TestCase):
         det.warmup_ms = 0.0
         det.warm_shapes = []
         det.inference_mode = "fp16-graph" if half else "fp32-eager"
+        det._last_pred = None
+        det._dumps = 0
+        det.graph_requested = True
+        det.inference_mode = "fp16-graph"
         return det
 
     def test_two_bad_frames_fall_back_to_fp32(self):
@@ -126,6 +135,96 @@ class DetectorAuditTest(unittest.TestCase):
         self.assertEqual(status["dets"]["n"], 1)
         self.assertEqual(status["dets"]["usable"], 1)
         self.assertEqual(status["dets"]["x"], [10.0, 120.0])
+
+
+class FaultDumpTest(unittest.TestCase):
+    """判死时要把肇事帧落盘（D-046）：23:07 局的 `dets` 是「有限但全退化成 0」，
+    只看数字分不清「画面不正常」还是「图 replay 出错」，必须留一张原图。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old = os.environ.get("LIE_YOLO_DIAG_DIR")
+        os.environ["LIE_YOLO_DIAG_DIR"] = self.tmp.name
+
+    def tearDown(self):
+        if self._old is None:
+            os.environ.pop("LIE_YOLO_DIAG_DIR", None)
+        else:
+            os.environ["LIE_YOLO_DIAG_DIR"] = self._old
+        self.tmp.cleanup()
+
+    def _det(self):
+        from tracker.yolo_tracker import YoloShapeDetector
+
+        det = object.__new__(YoloShapeDetector)
+        det.half = True
+        det._graph = None
+        det._pending_fp32 = False
+        det._bad_dets = 0
+        det._fp32_retries = 0
+        det.last_dets = {}
+        det.graph_error = ""
+        det.warm_error = ""
+        det.warmup_ms = 0.0
+        det.warm_shapes = []
+        det._last_pred = None
+        det._dumps = 0
+        det.graph_requested = True
+        det.inference_mode = "fp16-graph"
+        return det
+
+    def test_two_bad_frames_dump_the_frame(self):
+        det = self._det()
+        img = make_window(W, H, ROI)
+        det._audit_dets(_junk(), (H, W), img)
+        self.assertFalse(list(Path(self.tmp.name).glob("*.png")), "单帧不落盘")
+        det._audit_dets(_junk(), (H, W), img)
+        pngs = list(Path(self.tmp.name).glob("*.png"))
+        self.assertEqual(len(pngs), 1, "判死那一帧要存原图")
+        self.assertTrue(det.last_dets.get("dump", "").endswith(".png"))
+        payload = json.loads(pngs[0].with_suffix(".json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["dets"]["n"], 134)
+        self.assertEqual(payload["dets"]["usable"], 0)
+        self.assertEqual(payload["image_shape"], list(img.shape))
+        self.assertNotIn("pred_dtype", payload, "没有原始张量时不该编造 pred 字段")
+
+    def test_dump_count_is_capped(self):
+        det = self._det()
+        img = make_window(W, H, ROI)
+        det._dumps = DIAG_MAX_DUMPS
+        det._audit_dets(_junk(), (H, W), img)
+        det._audit_dets(_junk(), (H, W), img)
+        self.assertFalse(list(Path(self.tmp.name).glob("*.png")), "到上限就不再写盘")
+        self.assertNotIn("dump", det.last_dets)
+
+    def test_status_reports_pending_fp32(self):
+        det = self._det()
+        det._audit_dets(_junk(), (H, W), make_window(W, H, ROI))
+        self.assertFalse(det.inference_status()["pending_fp32"], "第一帧还没判死")
+        det._audit_dets(_junk(), (H, W), make_window(W, H, ROI))
+        status = det.inference_status()
+        self.assertTrue(status["pending_fp32"], "「已回退但还没重建」要能在日志里区分")
+        self.assertEqual(status["mode"], "fp32-eager")  # 兼容旧字段：此时模型其实还是半精度
+
+    def test_pred_stats_separates_failure_modes(self):
+        torch = __import__("torch")
+        # 正常输出：框分支有值
+        good = torch.zeros((1, 6, 4))
+        good[:, :4] = torch.tensor([[[10.0, -5.0, 30.0, 60.0]]]).transpose(1, 2).repeat(1, 1, 4)
+        stats = _pred_stats(good)
+        self.assertEqual(stats["pred_shape"], [1, 6, 4])
+        self.assertGreater(stats["box_absmax"], 0.0)
+        self.assertEqual(stats["n_nan"], 0)
+        # 23:07 局那种：框分支全 0，类别分支有余量
+        zero = torch.zeros((1, 6, 130))
+        zero[:, 4:] = 0.3
+        stats = _pred_stats(zero)
+        self.assertEqual(stats["box_absmax"], 0.0)
+        self.assertEqual(stats["box_zero_frac"], 1.0)
+        self.assertAlmostEqual(stats["cls_max"], 0.3, places=5)
+        # 真 NaN
+        nan = torch.full((1, 6, 8), float("nan"))
+        self.assertEqual(_pred_stats(nan)["n_nan"], 48)
 
 
 class UnusableWatchdogTest(unittest.TestCase):

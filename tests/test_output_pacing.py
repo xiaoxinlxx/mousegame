@@ -100,16 +100,45 @@ class PauseGateTest(SettingsCase):
         self.assertIs(track_rhythm.PauseSchedule, pause_schedule.PauseSchedule)
 
     def test_frozen_share_matches_lambda_times_duration(self) -> None:
-        """λ=2/s、固定 60 ms → 冻结占比应≈12%，且每段必须是整段而不是单个 tick。"""
+        """λ=2/s、固定 60 ms → 冻结占比 ≈ dur/(间隔+dur)，且每段必须是整段而不是单个 tick。
+
+        分两段测，因为「占比」本身是个随机量：
+        1. `PauseSchedule` 直接给定种子 → 确定值。更新过程的理论占比是
+           0.06/(0.5+0.06)=0.107，种子 2026 的 20 s 样本是 0.133（44 次停顿）。
+        2. 在线门（真机用 `seed=None`，每局节奏不同才像人）只断言「确实会冻结、
+           每段是整段、占比落在合理带宽」——原来用 ±0.03 卡 0.12，本机 8 次跑
+           3 次翻车（单次 20 s 只有 ~40 次停顿，样本占比 0.07–0.15 都正常）。
+        """
         self.settings.save({"mouse_pause_enabled": True, "mouse_pause_rate_hz": 2.0,
                             "mouse_pause_ms": 60.0, "mouse_pause_sigma": 0.0,
                             "mouse_pause_max_err_px": 1e6})
-        motion = _stub_motion()
         tick = 0.004
+
+        # --- 1) 调度器：固定种子，结果确定
+        plan = pause_schedule.PauseSchedule(rate_hz=2.0, p50_s=0.06, sigma=0.0, seed=2026)
         frozen = 0
         runs: list[int] = []
         run = 0
+        for i in range(int(20.0 / tick)):
+            once = plan(i * tick, None)
+            frozen += int(once)
+            if once:
+                run += 1
+            elif run:
+                runs.append(run)
+                run = 0
+        share = frozen * tick / 20.0
+        self.assertAlmostEqual(share, 0.133, delta=0.005, msg=f"调度器冻结占比 {share:.3f}")
+        self.assertEqual(plan.count, 44)
+        # 每段至少 60 ms / 4 ms = 15 tick（首末各允许 1 tick 的边界误差）
+        self.assertGreaterEqual(min(runs), 14)
+
+        # --- 2) 在线门：走真实链路（种子由 OS 熵决定），只要求性质成立
+        motion = _stub_motion()
         t0 = time.perf_counter()
+        frozen = 0
+        runs = []
+        run = 0
         for i in range(int(20.0 / tick)):
             once = self.follower._pause_gate(t0 + i * tick, motion)
             frozen += int(once)
@@ -118,10 +147,12 @@ class PauseGateTest(SettingsCase):
             elif run:
                 runs.append(run)
                 run = 0
-        self.assertAlmostEqual(frozen * tick / 20.0, 0.12, delta=0.03)
-        self.assertTrue(runs)
-        # 每段至少 60 ms / 4 ms = 15 tick（首末各允许 1 tick 的边界误差）
-        self.assertGreaterEqual(min(runs), 14)
+        share = frozen * tick / 20.0
+        self.assertTrue(runs, "20 秒内一次都没停，说明门根本没生效")
+        self.assertGreaterEqual(min(runs), 14, "每个冻结段都该是整段（≥15 tick）")
+        # 宽带宽：单次样本的标准差约 2%，0.05–0.20 是 5σ 以上
+        self.assertGreater(share, 0.05, f"冻结占比 {share:.3f} 偏低")
+        self.assertLess(share, 0.20, f"冻结占比 {share:.3f} 偏高")
 
     def test_no_pause_while_far_behind(self) -> None:
         """落后 200 px 时不许停：那是主动放弃跟随，不是「拟人」。"""

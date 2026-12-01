@@ -10,6 +10,7 @@ YOLO 检出石盘内所有图形（真目标和背景上的浮雕诱饵）。诱
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
@@ -24,7 +25,7 @@ import numpy as np
 from .baseline_tracker import CausalShapeTracker as BaselineTracker, TrackerConfig, TrackResult
 from .phase_registration import PhaseRegistration
 from .yolo_graph import (MODE_COMBO, MODE_OFF, CudaGraphForward, LetterBoxer,
-                         postprocess, resolve_mode, to_tensor)
+                         first_tensor, postprocess, resolve_mode, to_tensor)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WEIGHTS = ROOT / "models" / "lie_yolo11s.pt"
@@ -118,6 +119,10 @@ RESIDUAL_MIN_DT = 0.028
 MAX_UNUSABLE_SEC = 1.5
 # 同样的判定至少要有这么多帧，避免一帧抖动就翻脸
 MIN_UNUSABLE_FRAMES = 15
+# 审计判死时把「肇事帧」落盘的目录（可用环境变量覆盖）与单进程导出上限。
+# 一张 635×423 的 PNG 约 200 KB，一份 JSON 不到 1 KB；只在出故障的那一两帧写。
+DIAG_DIR = os.environ.get("LIE_YOLO_DIAG_DIR") or str(ROOT / "outputs" / "diag")
+DIAG_MAX_DUMPS = 5
 
 
 def usable_dets(dets, height: int, width: int) -> int:
@@ -140,6 +145,25 @@ def usable_dets(dets, height: int, width: int) -> int:
     ok &= (size_w >= 1.0) & (size_h >= 1.0)
     ok &= (b[:, 2] >= 0.0) & (b[:, 3] >= 0.0) & (b[:, 0] <= width) & (b[:, 1] <= height)
     return int(ok.sum())
+
+
+def _pred_stats(pred) -> dict:
+    """原始输出张量（1, 4+nc, N）的极值统计，只在故障取证时调用（会同步一次）。
+
+    目的：区分「框分支输出全 0」「类别分支爆表」「整块 NaN」这几种完全不同的坏法。
+    """
+    out: dict = {"pred_dtype": str(pred.dtype), "pred_shape": [int(v) for v in pred.shape]}
+    t = pred
+    if t.dim() == 3:
+        t = t[0]
+    boxes, cls = t[:4], t[4:]
+    out["box_absmax"] = round(float(boxes.abs().max()), 3)
+    out["box_min"] = round(float(boxes.min()), 3)
+    out["box_max"] = round(float(boxes.max()), 3)
+    out["box_zero_frac"] = round(float((boxes == 0).float().mean()), 3)
+    out["cls_max"] = round(float(cls.max()), 4)
+    out["n_nan"] = int((~t.isfinite()).sum())
+    return out
 
 
 @dataclass(frozen=True)
@@ -245,6 +269,9 @@ class YoloShapeDetector:
         # D-045：逐帧审计检出输出，全不可用就回退 fp32（见 `_audit_dets`）
         self._bad_dets = 0
         self.last_dets: dict = {}
+        # D-046：判死时保留原始 pred（不触发同步）与已导出份数，供现场取证
+        self._last_pred = None
+        self._dumps = 0
         if self.half:
             self._install_graph()
             if self._graph is not None:
@@ -362,6 +389,9 @@ class YoloShapeDetector:
             "graph": self._graph.status() if self._graph is not None else None,
             "warmup_ms": round(float(self.warmup_ms), 1),
             "warm_shapes": [list(s) for s in self.warm_shapes],
+            # 回退是「下一帧才重建」的：这一帧 `_graph` 已经置空、模型还是半精度的那一个。
+            # 分开记，日志里就不会把「待重建」误读成「已经在跑 fp32」。
+            "pending_fp32": bool(self._pending_fp32),
             # 最近一帧的检出审计（D-045）：n=原始框数 / usable=可用框数 /
             # finite=坐标有限数 / x,y=有限框的范围。出问题时这一行就是证据。
             "dets": dict(self.last_dets),
@@ -377,16 +407,21 @@ class YoloShapeDetector:
             dets = self._detect_graph(image)
         else:
             dets = self._detect_predict(image)
-        self._audit_dets(dets, image.shape[:2])
+        self._audit_dets(dets, image.shape[:2], image)
         return dets
 
-    def _audit_dets(self, dets: np.ndarray, shape) -> None:
+    def _audit_dets(self, dets: np.ndarray, shape, image: np.ndarray | None = None) -> None:
         """逐帧审计：组合路径连续两帧一个可用框都没有 → 回退 fp32（D-045）。
 
         22:49 局全程 `n=134 / 可用 0`（`decoy_ids` 134 个、候选框全被
         `candidate_snapshot` 丢掉），`fallbacks` 却是 0 —— 组合路径自认为一切正常。
         加这道审计后，这种状态下下一帧就会重建 fp32 模型继续跑，而不是锁死。
         只在半精度/组合档生效：fp32 下重试没有意义（重建的还是同一个模型）。
+
+        D-046：判死那一次把肇事画面与原始 `pred` 统计一起落盘。23:07 局的
+        `dets` 是 `n=130 / usable=0 / finite=130 / x=[0,0] / y=[0,0]`——坐标不是
+        NaN，而是**全部退化成 (0,0,0,0)**，光靠这几个数分不清是「画面本身不正常」
+        还是「图 replay 出了错」。存一张原图 + 一次 pred 极值就能一眼定性。
         """
         h, w = int(shape[0]), int(shape[1])
         n = int(len(dets))
@@ -406,7 +441,37 @@ class YoloShapeDetector:
         self._bad_dets += 1
         if self._bad_dets >= 2 and self.half:
             self._bad_dets = 0
+            dumped = self._dump_frame(image, stats)
+            if dumped:
+                self.last_dets = dict(stats, dump=dumped)
             self._note_graph_failure(f"检出全部不可用（n={n}, usable=0），已回退 fp32")
+
+    def _dump_frame(self, image, stats: dict) -> str | None:
+        """把「检出全不可用」的那一帧原样存成 PNG，并在同名 JSON 里记原始 pred 统计。
+
+        只在故障帧调用（一次 `.item()` 的同步换一份可复盘的现场），任何异常都吞掉
+        ——取证绝不能影响出框。
+        """
+        if image is None or self._dumps >= DIAG_MAX_DUMPS:
+            return None
+        try:
+            out_dir = Path(os.environ.get("LIE_YOLO_DIAG_DIR") or DIAG_DIR)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            base = out_dir / f"audit_{time.strftime('%Y%m%d_%H%M%S')}_{self._dumps}"
+            ok, buf = cv2.imencode(".png", np.asarray(image))
+            png = base.with_suffix(".png")
+            if ok:
+                buf.tofile(str(png))
+            info = {"dets": dict(stats), "image_shape": list(np.shape(image))}
+            pred = self._last_pred
+            if pred is not None:
+                info.update(_pred_stats(pred))
+            self._dumps += 1
+            base.with_suffix(".json").write_text(
+                json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+            return str(png) if ok else str(base.with_suffix(".json"))
+        except Exception:  # pragma: no cover - 取证失败不能影响出框
+            return None
 
     def _detect_graph(self, image: np.ndarray) -> np.ndarray:
         """组合路径：letterbox + tensor + forward（CUDA Graph）+ NMS。"""
@@ -415,6 +480,7 @@ class YoloShapeDetector:
             x = to_tensor(padded, self.device, True)
             with self._torch.inference_mode():
                 pred = self._graph(x)
+            self._last_pred = first_tensor(pred)  # 仅存引用，不同步；供故障帧取证
             return postprocess(pred, ratio, pad, image.shape[:2], self.conf, self.iou, self.imgsz)
         except Exception as exc:
             self._note_graph_failure(f"graph 路径异常: {type(exc).__name__}: {exc}")
@@ -422,6 +488,7 @@ class YoloShapeDetector:
 
     def _detect_predict(self, image: np.ndarray) -> np.ndarray:
         """默认路径：完全走 ultralytics 的 predict（fp32，与历史行为一致）。"""
+        self._last_pred = None  # 这一帧没有可留存的原始张量，别让取证读到上一帧的
         result = self.model.predict(image, imgsz=self.imgsz, conf=self.conf, iou=self.iou,
                                     device=self.device, verbose=False, **self._predict_extra)[0]
         boxes = result.boxes
