@@ -147,6 +147,13 @@ class YoloConfig:
 class YoloShapeDetector:
     """YOLO 推理封装；同一权重、设备与精度档在进程内只加载一次。"""
 
+    # 启动期预热用的 arena ROI（h, w），按实机出现过的窗口尺寸取：
+    #   645/646×432 → letterbox 544×768；636×422~424 → letterbox 512×768。
+    # 只预热一个形状是不够的：D-044 的 21:51 局窗口是 636×422，真实形状 512×768
+    # 正好没预热到。顺序有讲究——**最后一项会保留为绑定形状**，所以把近期常见的
+    # 512×768 放最后。预热第二个形状很便宜（kernel 已在第一个形状里加载完）。
+    WARM_ROIS = ((432, 646), (422, 636))
+
     # 键里必须带精度档：CUDA Graph 组合会 `model.half()` 原地改权重，
     # 若与 fp32 共用同一实例，同进程里后建的 fp32 检测器会拿到半精度权重。
     _models: dict[tuple[str, str, str], object] = {}
@@ -203,6 +210,7 @@ class YoloShapeDetector:
         self.graph_error = ""
         self.warm_error = ""
         self.warmup_ms = 0.0
+        self.warm_shapes: list[list[int]] = []
         self._graph: CudaGraphForward | None = None
         self._lb: LetterBoxer | None = None
         self._pending_fp32 = False
@@ -274,14 +282,24 @@ class YoloShapeDetector:
         这笔开销落在开局第一帧的后果是灾难性的：跟踪器出结果时游戏已跨过阶段，
         20:55 那局就锁在石盘中心 (320.2, 220.2) 不动、后 409 帧全是 ACQUIRE/LOST。
         预热跑 3 次（首次 eager → 捕图 → replay），走完整条 letterbox+NMS 链路。
+
+        D-044 补充：一个形状不够。21:51 局窗口是 636×422（letterbox 512×768），
+        而这里原来只预热 646×432（544×768），首帧仍要现付新形状的代价。
+        现在按 `WARM_ROIS` 逐个预热，两个形状都覆盖。
         """
         started = time.perf_counter()
-        dummy = np.zeros((432, 646, 3), np.uint8)  # 实机最常见 ROI，letterbox 后 544×768
+        shapes: list[list[int]] = []
         try:
-            for _ in range(3):
-                self._detect_graph(dummy)
+            for h, w in self.WARM_ROIS:
+                dummy = np.zeros((h, w, 3), np.uint8)
+                for _ in range(3):
+                    self._detect_graph(dummy)
+                bound = getattr(self._graph, "bound_shape", None) if self._graph is not None else None
+                if bound:
+                    shapes.append([int(v) for v in bound])
         except Exception as exc:  # pragma: no cover - `_detect_graph` 自己已兜底
             self.warm_error = f"预热失败: {type(exc).__name__}: {exc}"
+        self.warm_shapes = shapes
         self.warmup_ms = (time.perf_counter() - started) * 1000.0
         if self._graph is None and self._pending_fp32:
             # 预热阶段就判死（构图/ replay 异常）：构造期直接重建 fp32，
@@ -313,6 +331,7 @@ class YoloShapeDetector:
             "half": bool(self.half),
             "graph": self._graph.status() if self._graph is not None else None,
             "warmup_ms": round(float(self.warmup_ms), 1),
+            "warm_shapes": [list(s) for s in self.warm_shapes],
             "error": self.graph_error or self.warm_error or None,
         }
 
@@ -458,13 +477,35 @@ class YoloShapeTracker:
                          if yb - ya >= 4 else None)
         return bands
 
-    def _dialog_closed(self, frame: np.ndarray, t: float) -> bool:
+    def _chrome_changed(self, frame: np.ndarray) -> bool:
+        """标题栏与底部说明栏变了 → 对话框已关闭（内容级证据，逐帧可判）。
+
+        注意这里**只**看画面内容，不看时间。时间门见 `_empty_timeout`：它必须
+        等这一帧真的检出为空才能用（D-044）。
+        """
         diffs = [float(np.abs(cur - ref).mean())
                  for cur, ref in zip(self._chrome_bands(frame), self._chrome_ref)
                  if cur is not None and ref is not None and cur.shape == ref.shape]
-        if diffs and min(diffs) > CHROME_CHANGED:
-            return True
+        return bool(diffs) and min(diffs) > CHROME_CHANGED
+
+    def _empty_timeout(self, t: float) -> bool:
+        """「一帧都没检出」已经超过 `MAX_EMPTY_SEC`。
+
+        调用方必须保证当前这一帧的 `len(dets) == 0`（D-044）：单帧卡顿会让
+        `t - _last_dets_t` 直接超过阈值，但那一帧其实检出了十几个框。
+        """
         return self._last_dets_t is not None and t - self._last_dets_t > MAX_EMPTY_SEC
+
+    def _close_frame(self, frame: np.ndarray, dt: float, x0: int, y0: int, w: int, h: int,
+                     need_frames: int = 2) -> TrackResult:
+        """判关路径：第一帧先 LOST 外推，第二帧才真的 reset 回 ACQUIRE。"""
+        self._closed_frames += 1
+        if self._closed_frames >= need_frames:
+            self.reset()
+            return TrackResult(x0 + w * 0.5, y0 + h * 0.5, 0.0, False)
+        self.mode = "LOST"
+        self._coast(dt)
+        return self._result(frame.shape, 0.3)
 
     def _result(self, frame_shape, confidence: float) -> TrackResult:
         x0, y0, w, h = self.dialog_roi
@@ -531,14 +572,8 @@ class YoloShapeTracker:
         if t - self._start_t < 0.5:
             # 对话框可能仍在渐显，捕获后的半秒内持续刷新参考条带
             self._chrome_ref = self._chrome_bands(frame)
-        elif self._dialog_closed(frame, t):
-            self._closed_frames += 1
-            if self._closed_frames >= 2:
-                self.reset()
-                return TrackResult(x0 + w * 0.5, y0 + h * 0.5, 0.0, False)
-            self.mode = "LOST"
-            self._coast(dt)
-            return self._result(frame.shape, 0.3)
+        elif self._chrome_changed(frame):
+            return self._close_frame(frame, dt, x0, y0, w, h)
         self._closed_frames = 0
         if self._last_dets_t is None:
             self._last_dets_t = t
@@ -600,6 +635,16 @@ class YoloShapeTracker:
         dets = self.detector.detect(arena)
         if len(dets):
             self._last_dets_t = t
+        elif self._empty_timeout(t):
+            # 空检出持续 MAX_EMPTY_SEC 才判关。**必须在检测之后判**（D-044）：
+            # 21:51 局首帧 yolo 3145 ms，第二帧时间戳就跳了 3.32 s，旧代码在检测
+            # 之前用 `t - _last_dets_t > 2.5` 判关 → 第二帧 LOST、第三帧 reset 回
+            # ACQUIRE，之后再没捕获成功，鼠标锁死 17 s。
+            # 这里只需要 1 帧：条件本身已是「这一帧没框 + 已经空了两秒半」，
+            # 比原来的「连续两帧」更严（`_closed_frames` 在上面被清过 0）。
+            if prof:
+                self._close_stage(stage, t_guard, cpu_guard)
+            return self._close_frame(frame, dt, x0, y0, w, h, need_frames=1)
         if prof:
             now_p = time.perf_counter()
             stage["yolo"] = (now_p - t_detect) * 1000.0

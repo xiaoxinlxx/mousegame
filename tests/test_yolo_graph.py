@@ -274,7 +274,7 @@ class WarmGraphTest(unittest.TestCase):
         det.warmup_ms = 0.0
         return det
 
-    def test_runs_three_passes_and_records_cost(self):
+    def test_runs_three_passes_per_warm_shape(self):
         det = self._bare()
         seen = []
 
@@ -285,9 +285,15 @@ class WarmGraphTest(unittest.TestCase):
         det._detect_graph = fake_detect
         det._warm_graph()
 
-        # 3 次：首次 eager（1.6 s）→ 捕图（50 ms）→ replay，正好覆盖整条链
-        self.assertEqual(len(seen), 3)
-        self.assertEqual(seen[0], (432, 646, 3))
+        # 每个形状 3 次：首次 eager（1.6 s）→ 捕图（50 ms）→ replay，正好覆盖整条链
+        from collections import Counter
+
+        counts = Counter(seen)
+        self.assertEqual(sorted(counts), [(422, 636, 3), (432, 646, 3)])
+        self.assertEqual(list(counts.values()), [3, 3])
+        # 顺序有意义：最后一个 ROI 决定预热结束后保留的绑定形状
+        self.assertEqual(seen[:3], [(432, 646, 3)] * 3)
+        self.assertEqual(seen[3:], [(422, 636, 3)] * 3)
         self.assertGreater(det.warmup_ms, 0.0)
         self.assertEqual(det.warm_error, "")
 

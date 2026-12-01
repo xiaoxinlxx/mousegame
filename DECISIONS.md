@@ -1404,3 +1404,48 @@ D-036 说「`imgsz=768` 固定、letterbox 到同一张量」。**测下来是�
 1. `runtime.execution.inference.mode` —— 是不是目标档位（`fp32-eager` / `fp16-graph`）。19:31 那两局就是没生效白跑的。
 2. `identity_diagnostics.candidates` 的框宽中位数 —— 这个场景应该是 **~136 px**、每帧 15 个。掉到 30 px 就说明画面不是平时那个（换图/缩放），**先别测性能**。
 3. `identity_diagnostics.startup_info.initial_target_coverage.status` —— 首次在 13:11 局报出 `unmatched`：**白点被 CPU 看见、却没有任何 YOLO 框盖住它**，这是「模型不认识这个画面」的现成报警器，比事后看鼠标乱跑早 10 秒。
+
+---
+
+## D-044：21:51 局「卡一下然后锁死」——真凶不是首帧慢本身，而是**首帧慢触发了「对话框已关闭」误判**，一帧卡顿就把跟踪器 reset 回 ACQUIRE；已修 + 预热补到第二个形状
+
+**日期**：2026-12-01
+**状态**：已实施（`tracker/yolo_tracker.py`），回归 250 项（新增 6 项）
+
+### 一、三局日志的事实
+| | 21:51:54（失败局） | 21:52:09 | 21:52:29 |
+| --- | --- | --- | --- |
+| 推理档 | `fp16-graph` | 同 | 同 |
+| `graph` | `shape [544,768]` `captures 1` `fallbacks 0` | `shape [512,768]` `captures 2` `fallbacks 0` | 同 |
+| 诊断帧数 | **7**（之后 260 行全是空诊断） | 373 | 296 |
+| 模式 | COUNTDOWN 1 / LOST 1 / **ACQUIRE 5** | COUNTDOWN 158 / TRACK 199 / COAST 10 | COUNTDOWN 59 / TRACK 229 / COAST 2 |
+| 首帧 `stage_ms.yolo` | **3145.5 ms**（`cpu 2841.6` / `wait 315.9`） | 148.6 ms | 28.0 ms |
+| 候选框宽 p50 / 每帧候选数 | 123 / 0（arena 立刻丢了） | 102 / 15 | 132 / 15 |
+
+三局是**同一个进程**（pid 27064），共用一次 `warmup_ms = 2870.5`、一次 `capture_ms = 94.09`；预热绑定的是 `[544,768]`，而这三局实际 arena 是 `636×422~424` → letterbox **`[512,768]`**（`544` 那一档对应 426 及以上的高度）。第二局 `captures 2`、`capture_ms 129.29` 就是后来重捕的 512 形状。
+
+### 二、病根：时间门放在检测**之前**
+`_track` 原来的顺序是「先判关，再检测」：
+
+```python
+elif self._dialog_closed(frame, t):      # 里面就一条 t - _last_dets_t > MAX_EMPTY_SEC(2.5)
+```
+- 第 1 帧（t=0.0）检出 16 个框 → `_last_dets_t = 0.0`；
+- 第 1 帧本身花了 3.15 s，第 2 帧的时间戳是 **3.32 s** → `3.32 - 0.0 > 2.5` → 判「对话框已关闭」→ LOST 外推；
+- 第 3 帧（t=3.347）同样超阈值 → `_closed_frames = 2` → **`reset()` 回 ACQUIRE**；
+- 之后 17 秒（到日志结束）一直是 ACQUIRE、`dialog_roi = null`、`infer_ms 1.4`（连 YOLO 都不跑），鼠标保持不动 —— 用户看到的「锁死」。
+
+**关键认识**：`t - _last_dets_t` 只在「真的没有检出」时才有意义。这一条时间门把**我们自己造成的卡顿**当成了**画面给我们的证据**，于是一帧慢就自毁。D-042 的 20:55 局（首帧 2822 ms、后 409 帧 ACQUIRE/LOST）是同一个机制，当时只归因到「首帧慢」，这一轮才定位到中间这步误判。
+
+### 三、修法（两处，都很小）
+1. **时间门挪到检测之后**：`_dialog_closed` 拆成 `_chrome_changed`（只看标题栏/说明栏内容，逐帧可判）+ `_empty_timeout`（时间门），后者只在 `len(dets) == 0` 时才允许判。空检出路径 `need_frames = 1`（「这一帧没框 + 已经空了两秒半」比原来的「连续两帧」更严），`_chrome_changed` 路径保持原来的「连续两帧才 reset」。
+2. **预热补到第二个形状**：`WARM_ROIS = ((432,646),(422,636))`，每个形状 3 次（首次 eager → 捕图 → replay），`warm_shapes` 记进 `inference_status()`。最后一项决定预热结束时的绑定形状，所以把近期常见的 `512×768` 放最后。
+
+### 四、验证
+- 单测 **+6 项**（`tests/test_dialog_close_gate.py`）：单帧卡 3.3 s 不判关、卡顿后目标点仍在动、连续空检出超 2.5 s 仍要判关、未到 2.5 s 不提前放弃、标题栏+说明栏同时变才关、只变一条不算关。全量 **250 项**（唯一失败是 `test_250hz_ticks_are_about_twice_120hz` 这类时序敏感项，本机满载时抖动，单独重跑 3 次全绿）。
+- 行为不变性：`compare_yolo_precision.py run --video cycle_00065.avi`（900 帧）与 D-039 的 `yolo_precision_fp32.json` **逐帧比对：mode 不同 0 帧、目标点不同 0 帧（最大差 0.000 px）、框数不同 0 帧**。
+- 预热效果（真 GPU）：`warm_shapes [[544,768],[512,768]]`、`captures 2`、`fallbacks 0`；随后首次 `detect` 636×422 **8.2 ms**（改前 18.3 / 30.7 ms，且要等第二帧才捕图）。
+
+### 五、未闭合
+- **首帧 3145 ms 本身归因未定**：离线隔离测试里，预热后首次 512×768 的 eager 只要 18–31 ms、捕图 97–116 ms，**形状不匹配解释不了 3.1 s**。同进程 `warmup_ms` 也从平时的 1580–1737 ms 涨到 2870 ms，指向**开局瞬间整机/GPU 争用**（`cpu 2841 / wait 316`，含驱动自旋等待）。待下一局用 `stage_ms.cpu` 复核：若仍出现「一帧 2–3 s 且 cpu 占绝大部分」，就是争用而非形状。
+- **reset 之后为何 17 s 都没能重捕**：`BaselineTracker` 在 ACQUIRE 阶段没再认出石盘（`arena None`、`phase none`）。按本修法不会再进这个状态，但「游戏中途掉出 TRACK 能否重捕」仍是个独立的鲁棒性缺口，未验证。
