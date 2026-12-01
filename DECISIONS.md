@@ -1363,3 +1363,44 @@ D-036 说「`imgsz=768` 固定、letterbox 到同一张量」。**测下来是�
 ### 六、验证与实装
 - 改 `tracker/yolo_graph.py`（`__call__` 释放顺序）、`tracker/yolo_tracker.py`（`_warm_graph`、`warmup_ms`/`warm_error`、`inference_status` 增 `warmup_ms`）。**控鼠与追踪逻辑一行未改。**
 - 新测试 3 项：`test_single_visit_shape_keeps_existing_graph`（探针不拆图、真实帧直接 replay）、`WarmGraphTest.test_runs_three_passes_and_records_cost`、`WarmGraphTest.test_warmup_failure_rebuilds_fp32_immediately`（预热判死要在构造期重建 fp32，不能留到第一帧）。回归 **244 项全绿**，`py_compile` / `node --check` 通过。
+
+## D-043：13:11 那局的失败**不是 graph 的锅**——同一份代码、同一个 ROI，但 arena 里被检出的物体小了 4.4 倍，不是同一个画面；另确认 D-042 的预热在实机生效
+
+用户 12-01 打了背靠背两局（相隔 86 秒，`code_sha256` 都是 `ebe456a7…`，权重 sha256 相同）：
+
+| 局 | 开关 | 档位（日志确认） | `yolo` p50 | `total` p50 | 帧数/时长 | 结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 13:10:20 | `rem` 保留 | `fp32-eager` | 24.29 | 48.29 | 262 / 13.77 s（19 fps） | 正常：COUNTDOWN 54 / TRACK 194 |
+| 13:11:46 | `rem` 删掉 | `fp16-graph` | **12.56** | **25.76** | 407 / 13.75 s（29.6 fps） | **失败**：COAST 382 / TRACK **2** |
+
+### 一、D-042 的预热修复在实机成立（本轮唯一的好消息）
+- 全程 **401/401 帧**都是 `identity_diagnostics.inference.mode = fp16-graph`，`graph.shape = [544,768]`、`captures = 1`、**`fallbacks = 0`**、`error = null` —— 没有重捕、没有回退。
+- `warmup_ms = 1580`（启动期吃掉），**开局第一帧 `stage_ms.yolo = 31.9 ms`**（fp32 对照局首帧 47.6 ms）。20:55 那局的 2822 ms 没有再出现。**D-042 修法在真实 GPU 争用下确认有效。**
+- 速度：`yolo` 12.56 vs 24.29（**1.93×**，与 D-042 的 2.11×、D-040 离线的 −28% 同量级）；`total` 25.76 vs 48.29；fps 29.6 vs 19.0。
+- **口径边界**：两局 `reg`（纯 CPU 的 FFT 基准）分别是 7.31 / 11.96，说明两局不在同一个整机/争用状态。所以**干净的速度数仍取 D-042 那对同场景 A/B（归一化省 3.42 ms）**，本轮只当「方向与量级复核」。
+
+### 二、失败长什么样（不是「卡在中间」，是「跑出去再不动」）
+- 模式：`COAST 382 / COUNTDOWN 16 / TRACK 2 / LOST 1 / ACQUIRE 5`；`selected_id` 有 **96%** 的帧是 `null`。
+- 目标点：倒计时结束后靠外推一路往下，`target_y` 从 197 掉到 **−525**（坐标系原点在 ROI 左下、y 向上，即已经跑到屏幕下方 ~1.1k px），末尾光标停在 `(937, 1084)`，掉了 9 秒。
+- 用户看到的「这局失败了」＝鼠标滑到窗口下方不动。
+
+### 三、归因：不是精度，是**画面本身不一样**
+| 指标 | 13:10 fp32 | 13:11 fp16+Graph |
+| --- | --- | --- |
+| 候选框宽 p50 / p95 / max | **136 / 160 / 179** | **30 / 63 / 79** |
+| 每帧候选数 p50 | 15 | 5 |
+| `initial_target_coverage.status` | `matched`（3 次匹配） | **`unmatched`**（白点被 CPU 检出 **71** 次、被任一 YOLO 框覆盖 **0** 次） |
+| COUNTDOWN 帧数 | 54（0–2.57 s） | 16（0.17–0.77 s） |
+
+排掉「graph 把框算小了」的几种可能：
+1. **fp16 的框位误差只有 0.11 px**（D-039/D-040，1828 框对 p50 0.114），不可能把 136 px 的物体变成 30 px；而且框的**位置集合**也对不上（不是同一个场景缩放后的子集，是另一批物体）。
+2. **17 局历史（11-30 全天 + 12-01 上午三局）每帧候选数都是 14–15、框宽中位数 103–147 px**（含 11-30 的四局 `fp16-graph`：205531 / 205654 / 205715 / 210227，全是 15 个候选 + 136 px）。唯一例外就是 13:11 这局（5 个 + 30 px）。
+3. **用当前代码现跑一遍离线**（`compare_yolo_precision.py run --video cycle_00065.avi --graph --frames 40`）：候选 13 个/帧、框宽 p50 **150.2** —— 组合路径本身没问题。
+4. 窗口没变：两局 `dialog_roi` / `arena_roi` / `window_bbox` 一字不差（`[685,224,645,432]`），捕获层也没有任何 resize 代码。
+
+**结论**：13:11 那局 arena 里显示的**不是同一个画面**（同样 645×432 的 ROI 里，被检出的物体小了约 4.4 倍、数量从 15 掉到 5）。至于是换了图、换了视频片段、还是播放器缩放变了，**待用户确认**。因此这**两局不能当 A/B 用**，失败也不能记在 graph 头上。
+
+### 四、以后开跑前先看三个字段（30 秒自检）
+1. `runtime.execution.inference.mode` —— 是不是目标档位（`fp32-eager` / `fp16-graph`）。19:31 那两局就是没生效白跑的。
+2. `identity_diagnostics.candidates` 的框宽中位数 —— 这个场景应该是 **~136 px**、每帧 15 个。掉到 30 px 就说明画面不是平时那个（换图/缩放），**先别测性能**。
+3. `identity_diagnostics.startup_info.initial_target_coverage.status` —— 首次在 13:11 局报出 `unmatched`：**白点被 CPU 看见、却没有任何 YOLO 框盖住它**，这是「模型不认识这个画面」的现成报警器，比事后看鼠标乱跑早 10 秒。
