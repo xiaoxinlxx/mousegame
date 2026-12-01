@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-01（D-047）
+最后更新：2026-12-02（D-048）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +19,15 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-01，D-047）：23:25 局——取证文件拿到了，「画面 OOD」被证伪；保险丝第二次实机生效，整局 161 帧 TRACK 正常。**
+- **本轮（2026-12-02，D-048）：开局必坏的真因找到并修复——异形 eager 重建了 head 的 anchors，CUDA Graph 仍锚在旧地址。**
+  - **现象**：07:35 局 t=0.18 `n=132 usable=0`（box 75% 零）、t=0.40 `n=137 usable=0`（box 100% 零），`cls_max` 两帧不同（0.9272 / 0.9302）→ 类别分支真实、框分支恒 0。两张 PNG 是同一画面（开局倒计时「2」）。
+  - **坐标系的坑**：正常帧 `box_absmax 766` 是 `dist2bbox` 后的绝对 xyxy，不是 DFL 的 ltrb。所以 `absmax 0` ⇒ **distance 与 anchors 同时为 0**。（只把 DFL 权重清零只能得到 `absmax 764`，只解释一半。）
+  - **复现**：图绑好 512×768 后喂**一次** 96×96（不改绑图）→ 回到 512×768 第 2 帧起 `absmax=0.0 / zero_frac=1.0`。
+  - **根因**：`Detect.forward` 形状变化时 `self.anchors, self.strides = make_anchors(...)` 换地址，旧内存被 allocator 回收；图捕获的是旧地址的读 → `dist2bbox` 全 0。**触发者：`tools/local_model.py:53` 每次启动的 96×96 校验探针**（与主跟踪器共用同一份半精度模型实例）。
+  - **修法**：`CudaGraphForward._eager` 前后保存/恢复 head 的 `(anchors, strides, shape)`（`try/finally`）。**坑**：不能用 `isinstance(net.model,(list,tuple))` 判 head，它真实是 `nn.Sequential`；判错会让修复静默失效，现象变成 `absmax=8928`（anchors 长度不匹配广播）。
+  - **验证**：修复后同一脚本 5 次全好；200 帧真实链路中途插 96×96 探针 → 坏帧 0、未回退、仍 fp16-graph；**272 项全绿**；900 帧回放与 D-039 基线逐帧全同。
+  - **接手第一件事**：跑一局 `LIE_YOLO_GRAPH=1`，确认 `identity_info.inference` **全程**都是 `fp16-graph`、`error` 为 null、开局第 1 帧起 `dets.usable > 0`。若还有判死，`outputs/diag/` 会留两张图，按 D-047 的方法比画面。
+- **上轮（2026-12-01，D-047）：23:25 局——取证文件拿到了，「画面 OOD」被证伪；保险丝第二次实机生效，整局 161 帧 TRACK 正常。**
   - **这局不是失败**：222 帧 / 13.82 s，`COUNTDOWN 36 / TRACK 161 / COAST 18 / ACQUIRE 5 / LOST 1`；候选 p50 15、conf p50 0.773。t=0.18 `n=134 usable=0` → t=0.28 `n=120 usable=0` → 判死 → t=0.49 已是 fp32 且 15/15 可用 → 之后全程正常。
   - **首次拿到真实现场**：`outputs/diag/audit_20261201_232506_0.png` 是**开局倒计时**（石盘底 + 大号白字「2」+ 白箭头 + 绿点）。
   - **证伪**：同一张 PNG 离线跑 fp32 / fp16-eager / fp16-graph（连跑 30 次）**全部 15 个可用框、`box_absmax 766`**；现场 `cls_max 0.9297` 与离线完全一致 → **类别分支真实、框分支退化，不是画面让模型 OOD**。

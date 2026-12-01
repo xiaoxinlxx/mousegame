@@ -253,7 +253,35 @@ class CudaGraphForward:
 
     # --- 内部
     def _eager(self, x):
-        return self.net.forward(x)
+        """eager 前向，但**不许它改掉 head 的 anchors**（D-048）。
+
+        `Detect.forward` 里 `if self.shape != shape: self.anchors, self.strides =
+        make_anchors(...)` —— anchors 是普通属性，形状一变就换地址，旧 tensor 被
+        allocator 回收。而 CUDA Graph 把「读旧 anchors 地址」捕获成了固定 kernel，
+        于是 replay 读到的是被复用/清零的内存，`dist2bbox` 输出**精确为 0**：
+        框全塌到 (0,0)，类别分支不受影响（它不用 anchors）。
+
+        触发者就是 `tools/local_model.py` 的 96×96 校验探针：它和主跟踪器共享同一份
+        半精度模型实例，跑完一次异形 eager 就把图上锚定的 anchors 地址废掉了。现场
+        表现为「开局第 1 帧好、第 2 帧起 `n≈130 usable=0 box_absmax=0`」，且离线重放
+        同一张图永远正常（离线没有异形 forward）。
+        """
+        head = None
+        layers = getattr(self.net, "model", None)
+        if layers is not None and hasattr(layers, "__getitem__"):
+            try:
+                candidate = layers[-1]
+            except Exception:
+                candidate = None
+            if candidate is not None and hasattr(candidate, "anchors"):
+                head = candidate
+        if head is None:
+            return self.net.forward(x)
+        saved = (head.anchors, getattr(head, "strides", None), getattr(head, "shape", None))
+        try:
+            return self.net.forward(x)
+        finally:
+            head.anchors, head.strides, head.shape = saved
 
     def _replay(self, x):
         try:

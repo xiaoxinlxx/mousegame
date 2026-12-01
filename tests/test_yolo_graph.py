@@ -255,6 +255,69 @@ class CudaGraphForwardTest(unittest.TestCase):
 
 # ------------------------------------------------------------------ 启动期预热
 
+class EagerKeepsHeadAnchorsTest(unittest.TestCase):
+    """D-048：异形 eager 前向不能改掉 head 的 anchors。
+
+    `Detect.forward` 在形状变化时 `self.anchors, self.strides = make_anchors(...)`，
+    这是普通属性赋值（换地址）。CUDA Graph 把「读旧 anchors 地址」捕获成固定 kernel，
+    旧内存一旦被 allocator 复用，replay 出来的框就精确变成 0 —— 现场就是
+    「开局第 2 帧起 n≈130 / usable=0 / box_absmax=0，类别分支仍正常」。
+    启用者：`tools/local_model.py` 每次启动都会拿 96×96 合成图跑一次 detect。
+    """
+
+    class _Head:
+        def __init__(self):
+            self.anchors = "bound-anchors"
+            self.strides = "bound-strides"
+            self.shape = (512, 768)
+
+    def _net(self, head, store):
+        class Net:
+            def __init__(self):
+                self.model = [object(), head]
+
+            def forward(self, x):
+                store.append(tuple(x.shape[2:]))
+                # 模拟形状变化时的重建：属性被换成新对象（地址不再相同）
+                head.anchors, head.strides, head.shape = "rebuilt", "rebuilt", tuple(x.shape)
+                return ("eager-out", tuple(x.shape[2:]))
+
+        return Net()
+
+    def test_eager_restores_anchors(self):
+        head = self._Head()
+        seen = []
+        graph = CudaGraphForward(self._net(head, seen), "cuda:0",
+                                 backend=FakeBackend(accept=False))
+        graph(FakeTensor((1, 3, 96, 96)))
+        self.assertEqual(seen, [(96, 96)], "异形仍要真的跑一遍 eager")
+        self.assertEqual(head.anchors, "bound-anchors", "图还锚在旧地址上，不能换")
+        self.assertEqual(head.strides, "bound-strides")
+        self.assertEqual(head.shape, (512, 768))
+
+    def test_restore_happens_even_if_forward_raises(self):
+        head = self._Head()
+
+        class Boom:
+            def __init__(self):
+                self.model = [object(), head]
+
+            def forward(self, x):
+                head.anchors = "rebuilt"
+                raise RuntimeError("forward boom")
+
+        graph = CudaGraphForward(Boom(), "cuda:0", backend=FakeBackend(accept=False))
+        with self.assertRaises(RuntimeError):
+            graph(FakeTensor((1, 3, 96, 96)))
+        self.assertEqual(head.anchors, "bound-anchors")
+
+    def test_net_without_head_is_untouched(self):
+        net = FakeNet()
+        graph = CudaGraphForward(net, "cuda:0", backend=FakeBackend(accept=False))
+        graph(FakeTensor((1, 3, 512, 768)))
+        self.assertEqual(net.eager, 1)
+
+
 class WarmGraphTest(unittest.TestCase):
     """D-042：组合路径的一次性开销必须在构造期吃掉，不能落在开局第一帧。
 
