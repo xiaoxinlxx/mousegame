@@ -422,6 +422,10 @@ class YoloShapeDetector:
         `dets` 是 `n=130 / usable=0 / finite=130 / x=[0,0] / y=[0,0]`——坐标不是
         NaN，而是**全部退化成 (0,0,0,0)**，光靠这几个数分不清是「画面本身不正常」
         还是「图 replay 出了错」。存一张原图 + 一次 pred 极值就能一眼定性。
+
+        D-047：23:25 局留到了图，但只有第二帧 —— 离线重放那张图三种精度档全部正常，
+        「画面 OOD」被证伪，缺的恰恰是**第一次异常那一帧**。所以现在第一帧坏也落盘，
+        一次判死留两张连续坏帧，下回能直接比画面（相同→输入无关，不同→找共性）。
         """
         h, w = int(shape[0]), int(shape[1])
         n = int(len(dets))
@@ -439,6 +443,12 @@ class YoloShapeDetector:
             self._bad_dets = 0
             return
         self._bad_dets += 1
+        if self.half and self._bad_dets == 1:
+            # 判死要连错两帧，而 D-047 那局只留下了第二帧 —— 第一次异常那一帧的画面
+            # 恰恰是最想看的那张（是它先坏，还是画面先变？）。所以第一帧坏就先存一张。
+            first = self._dump_frame(image, stats)
+            if first:
+                self.last_dets = dict(stats, dump=first)
         if self._bad_dets >= 2 and self.half:
             self._bad_dets = 0
             dumped = self._dump_frame(image, stats)

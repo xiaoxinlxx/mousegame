@@ -173,20 +173,31 @@ class FaultDumpTest(unittest.TestCase):
         det.inference_mode = "fp16-graph"
         return det
 
-    def test_two_bad_frames_dump_the_frame(self):
+    def test_bad_frames_dump_both(self):
+        """D-047：第一帧坏就留一张，判死那帧再留一张 —— 两张连续坏帧才能比画面。"""
         det = self._det()
         img = make_window(W, H, ROI)
         det._audit_dets(_junk(), (H, W), img)
-        self.assertFalse(list(Path(self.tmp.name).glob("*.png")), "单帧不落盘")
+        pngs = list(Path(self.tmp.name).glob("*.png"))
+        self.assertEqual(len(pngs), 1, "第一帧坏也要留现场")
+        self.assertTrue(det.last_dets.get("dump", "").endswith(".png"))
         det._audit_dets(_junk(), (H, W), img)
         pngs = list(Path(self.tmp.name).glob("*.png"))
-        self.assertEqual(len(pngs), 1, "判死那一帧要存原图")
-        self.assertTrue(det.last_dets.get("dump", "").endswith(".png"))
+        self.assertEqual(len(pngs), 2, "判死那帧再加一张")
         payload = json.loads(pngs[0].with_suffix(".json").read_text(encoding="utf-8"))
         self.assertEqual(payload["dets"]["n"], 134)
         self.assertEqual(payload["dets"]["usable"], 0)
         self.assertEqual(payload["image_shape"], list(img.shape))
         self.assertNotIn("pred_dtype", payload, "没有原始张量时不该编造 pred 字段")
+
+    def test_good_frame_stops_dumping(self):
+        """第一帧坏、第二帧好：留一张就够，不必等到判死。"""
+        det = self._det()
+        img = make_window(W, H, ROI)
+        det._audit_dets(_junk(), (H, W), img)
+        det._audit_dets(np.array([[10, 10, 120, 130, 0.9]], np.float32), (H, W), img)
+        self.assertEqual(len(list(Path(self.tmp.name).glob("*.png"))), 1)
+        self.assertFalse(det._pending_fp32)
 
     def test_dump_count_is_capped(self):
         det = self._det()

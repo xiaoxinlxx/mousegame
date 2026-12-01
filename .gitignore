@@ -18,6 +18,7 @@ __pycache__/
 # 265 MB 逐帧会话日志、临时目录、旧代码备份、22 MB 状态流
 /outputs/sessions/
 /outputs/tmp/
+/outputs/diag/
 /outputs/code_backup_*/
 /outputs/stage0_damped_status.jsonl
 
