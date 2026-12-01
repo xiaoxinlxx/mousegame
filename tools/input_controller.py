@@ -190,6 +190,10 @@ class SettingsManager:
         # 输出节拍（D-035）：250 Hz ≈ 每 4 ms 一次位移，对齐真人 250 Hz 录制；
         # 120 = 旧行为。降下来可做 A/B（例如 120 看「阶梯感」是否消失）。
         "mouse_output_hz": 250.0,
+        # 相对鼠标模式（D-049）：True = 只发 MOUSEEVENTF_MOVE 的相对 dx/dy，
+        # 不碰 SetCursorPos / ABSOLUTE。默认 False（沿用绝对坐标），因为相对模式
+        # 的落点精度依赖系统「指针精确度」设置，且多屏/DPI 下需要先实机标定。
+        "mouse_relative_mode": False,
         # 停—动节奏（D-035）：真人连续追踪会「走 ~0.4 s 停 ~80 ms」（λ≈1.5/s、16% 静止）。
         # 默认取保守档 0.4 次/秒 × 60 ms（离线 ≈7–9% 静止，误差 p50 +0.3 px）；
         # 要完全贴人类签名把 rate 拉到 1.5、ms 拉到 80（离线误差 p50 +2.2 px、p90 +7.6 px）。
@@ -424,6 +428,13 @@ class MouseFollower:
     MOUSEEVENTF_MOVE = 0x0001
     MOUSEEVENTF_ABSOLUTE = 0x8000
     MOUSEEVENTF_VIRTUALDESK = 0x4000
+    # 相对模式单步位移上限（px）。250 Hz 下 250 px/tick ≈ 62500 px/s，远超真实
+    # 摆臂速度，限幅只用来挡住「极端跳变导致单次 dx/dy 过大」，避免一次
+    # mouse_event 把指针甩到屏幕另一端。
+    RELATIVE_MAX_STEP_PX = 250
+    # 一次 _write_cursor 最多拆几拍。250 px × 16 = 4000 px，够覆盖 4K 虚拟桌面
+    # 的整屏跳变（即时跟随路径需要「一次调用就到位」，否则同目标会被去重吞掉）。
+    RELATIVE_MAX_STEPS = 16
 
     def __init__(self, settings_manager: SettingsManager) -> None:
         self.settings_manager = settings_manager
@@ -661,6 +672,8 @@ class MouseFollower:
             "bezier_profile": os.path.basename(str(self.settings_manager.get("mouse_bezier_profile", "") or "")),
             "output_hz": round(self._output_hz(), 1),
             "pause": self._pause_snapshot(),
+            # D-049：会话日志据此区分本局输出是绝对坐标还是相对位移。
+            "relative_mode": self._relative_mode_enabled(),
         }
 
     def _pause_snapshot(self) -> dict:
@@ -791,8 +804,21 @@ class MouseFollower:
             self.target_velocity = (0.0, 0.0)
             self.condition.notify_all()
 
-    def _write_cursor(self, x: int, y: int) -> None:
-        """在物理虚拟桌面坐标中写入一次指针位置。"""
+    def _relative_mode_enabled(self) -> bool:
+        """相对鼠标模式开关（D-049）。默认 False = 沿用绝对坐标写入。"""
+        try:
+            return bool(self.settings_manager.get("mouse_relative_mode", False))
+        except Exception:
+            return False
+
+    def _write_cursor(self, x: int, y: int) -> bool:
+        """在物理虚拟桌面坐标中写入一次指针位置。
+
+        返回「是否真的发出了写入」。绝对模式恒为 True（与原实现一致）；
+        相对模式在 dx == dy == 0 时不发事件，返回 False。
+        """
+        if self._relative_mode_enabled():
+            return self._write_cursor_relative(x, y)
         u32.SetCursorPos(x, y)
         vx = u32.GetSystemMetrics(self.SM_XVIRTUALSCREEN)
         vy = u32.GetSystemMetrics(self.SM_YVIRTUALSCREEN)
@@ -803,6 +829,45 @@ class MouseFollower:
             norm_y = int(round((y - vy) * 65535.0 / float(vh - 1)))
             flags = self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE | self.MOUSEEVENTF_VIRTUALDESK
             u32.mouse_event(flags, norm_x, norm_y, 0, 0)
+        return True
+
+    def _write_cursor_relative(self, x: int, y: int) -> bool:
+        """只发相对位移：读真实坐标 → 算 dx/dy → 限幅拆分 → MOUSEEVENTF_MOVE。
+
+        D-049：不调用 SetCursorPos、不带 MOUSEEVENTF_ABSOLUTE。以「读当前真实
+        位置再补差」的闭环方式推进，因此不会累积截断误差（dx 被 int() 截成 0
+        时，下一次读到的差距会自然变大）。落点精度依赖 Windows「指针精确度」
+        关闭 + 指针速度 6/11，否则系统会按加速度曲线放大 dx/dy。
+
+        超过单步上限时**拆成多拍发完**，而不是截断后留给下一拍：即时跟随路径
+        对同一目标有去重（`last_target_screen == target` 直接返回），截断会让
+        指针永远停在半路。
+        """
+        point = wintypes.POINT()
+        if not u32.GetCursorPos(ctypes.byref(point)):
+            raise OSError("GetCursorPos 调用失败")
+        dx = int(x - point.x)
+        dy = int(y - point.y)
+        if dx == 0 and dy == 0:
+            return False
+        limit = self.RELATIVE_MAX_STEP_PX
+        sent = False
+        for _ in range(self.RELATIVE_MAX_STEPS):
+            if dx == 0 and dy == 0:
+                break
+            step_x, step_y = dx, dy
+            if abs(step_x) > limit or abs(step_y) > limit:
+                # 等比缩放，保持方向不变。
+                scale = float(limit) / float(max(abs(dx), abs(dy)))
+                step_x = int(round(dx * scale))
+                step_y = int(round(dy * scale))
+                if step_x == 0 and step_y == 0:  # 极小位移被截断，留给下一拍
+                    break
+            u32.mouse_event(self.MOUSEEVENTF_MOVE, step_x, step_y, 0, 0)
+            sent = True
+            dx -= step_x
+            dy -= step_y
+        return sent
 
     def _record_move(self, target: tuple[int, int]) -> None:
         with self.lock:
@@ -912,10 +977,14 @@ class MouseFollower:
                                         and self.pending_target is not None)
                 if write_ok:
                     next_position = (int(round(motion.x)), int(round(motion.y)))
-                    if next_position != last_sent:
-                        self._write_cursor(*next_position)
-                        self.telemetry.note_cursor_write(next_position, backend)
-                        self._record_move(target)
+                    # 相对模式（D-049）不能只看「目标点有没有变」：系统加速度会让
+                    # 真实落点与 motion.x 有偏差，而轨迹一旦停在同一整数点上，
+                    # 这里就会永远跳过写入、把偏差固化。改由 _write_cursor 用真实
+                    # 坐标判断 dx==dy==0，等于每个 tick 做一次闭环修正。
+                    if next_position != last_sent or self._relative_mode_enabled():
+                        if self._write_cursor(*next_position):
+                            self.telemetry.note_cursor_write(next_position, backend)
+                            self._record_move(target)
                         last_sent = next_position
             except Exception as exc:
                 self._record_motion_failure(backend, exc)
@@ -1011,10 +1080,11 @@ class MouseFollower:
                 return True
 
             # 关闭拟人轨迹时保留旧版即时跟随行为。
-            self._write_cursor(*target)
+            sent = self._write_cursor(*target)
             self.telemetry.mark_target_submitted(target, "instant", self._motion_params())
-            self.telemetry.note_cursor_write(target, "instant")
-            self._record_move(target)
+            if sent:
+                self.telemetry.note_cursor_write(target, "instant")
+                self._record_move(target)
             return True
         except Exception:
             return False

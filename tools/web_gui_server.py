@@ -1377,6 +1377,16 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
                 <div class="switch-row" style="margin-left: 30px;">
                     <div class="switch-label">
+                        <label for="chk-mouse-relative">相对鼠标模式</label>
+                        <span class="switch-desc">只发相对位移（MOUSEEVENTF_MOVE），不调用 SetCursorPos。可避开部分游戏的绝对坐标检测；代价是落点精度依赖系统指针设置 —— <b>需关闭 Windows「提高指针精确度」，指针速度保持默认 6/11</b>，否则加速度会把位移放大。默认关闭（沿用绝对坐标）</span>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="chk-mouse-relative" onchange="saveSettings()">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="switch-row" style="margin-left: 30px;">
+                    <div class="switch-label">
                         <label for="chk-mouse-pause">停—动节奏</label>
                         <span class="switch-desc">模拟人手「走一段停一下」：按泊松到达冻结输出（默认 0.4 次/秒 × 60 ms ≈ 7–9% 静止）。真人签名为 1.5 次/秒 × 80 ms；关闭 = 旧版连续伺服</span>
                     </div>
@@ -1751,6 +1761,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 document.getElementById('inp-mouse-output-hz').value = Number.isFinite(outputHz) ? Math.max(60, Math.min(250, outputHz)) : 250;
                 updateOutputHzLabel();
                 document.getElementById('chk-mouse-pause').checked = (data.mouse_pause_enabled !== false);
+                document.getElementById('chk-mouse-relative').checked = (data.mouse_relative_mode === true);
                 const pauseRate = Number(data.mouse_pause_rate_hz);
                 document.getElementById('inp-mouse-pause-rate').value = Number.isFinite(pauseRate) ? Math.max(0, Math.min(2, pauseRate)) : 0.4;
                 updatePauseRateLabel();
@@ -1800,6 +1811,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 mouse_motion_speed: Math.max(0.5, Math.min(2.0, Number(document.getElementById('inp-mouse-motion-speed').value) || 1.0)),
                 mouse_output_hz: Math.max(60, Math.min(250, Number(document.getElementById('inp-mouse-output-hz').value) || 250)),
                 mouse_pause_enabled: document.getElementById('chk-mouse-pause').checked,
+                mouse_relative_mode: document.getElementById('chk-mouse-relative').checked,
                 mouse_pause_rate_hz: Math.max(0, Math.min(2, Number(document.getElementById('inp-mouse-pause-rate').value) || 0)),
                 mouse_pause_ms: Math.max(40, Math.min(200, Number(document.getElementById('inp-mouse-pause-ms').value) || 60)),
                 mouse_feedforward_enabled: document.getElementById('chk-mouse-feedforward').checked,

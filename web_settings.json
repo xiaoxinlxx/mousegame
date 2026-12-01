@@ -20,6 +20,7 @@
   "mouse_target_smooth_ms": 40,
   "mouse_bezier_profile": "outputs/human/human_profile.json",
   "mouse_output_hz": 250,
+  "mouse_relative_mode": false,
   "mouse_pause_enabled": true,
   "mouse_pause_rate_hz": 0.4,
   "mouse_pause_ms": 60,

@@ -1674,3 +1674,39 @@ if self.dynamic or self.shape != shape:
 - D-047 的「不是画面 OOD」判断正确，但当时给的「两次 capture / 实机并发」两个候选都不对。**画面从来不是变量，anchors 地址才是。**
 - D-047 里「开局前 1 s 走 fp32」的让路方案**不再需要**：真因修掉后，开局第 1 帧起就能稳定跑组合路径。
 - `_audit_dets` 的熔丝（D-045）、两张坏帧落盘（D-047）都要留 —— 正是它们把这次从「猜画面」逼到「查内存」。
+
+## D-049：新增可选「相对鼠标模式」（`mouse_relative_mode`），默认关闭
+
+**背景**：绝对坐标写指针依赖 `SetCursorPos` + `MOUSEEVENTF_ABSOLUTE | VIRTUALDESK`。部分游戏对「指针瞬移」敏感（绝对事件看起来像外挂）。需要一个只发相对位移的可选档位。
+
+**决定**：新增 `mouse_relative_mode`，默认 `false`（完全沿用绝对路径，一个字节不变）。
+
+### 一、改写方式
+- 绝对路径：`_write_cursor` 原样保留（`SetCursorPos` + 归一化绝对事件）。
+- 相对路径 `_write_cursor_relative`：`GetCursorPos` → `dx = int(x - cx)`、`dy = int(y - cy)` → `dx == dy == 0` 直接返回（不发事件）→ 否则只发 `mouse_event(MOUSEEVENTF_MOVE, dx, dy, 0, 0)`。
+- **不累积截断误差**：每拍都读真实坐标再补差，`int()` 截断只是把 1 px 延后一拍，不会永久丢。
+
+### 二、单步限幅：拆拍而不是截断
+`RELATIVE_MAX_STEP_PX = 250`，`RELATIVE_MAX_STEPS = 16`（单次调用最多 4000 px）。
+
+**这里踩过一次**：第一版只做「截断到 250 px」，结果即时跟随路径（关闭拟人）一次大跳只走一半就停住 —— 因为 `update_position` 对同一目标有去重（`last_target_screen == target` 就直接 return），下一帧不会再补写。所以改成**同一次调用内拆成多拍发完**：单事件仍不超过 250 px（满足「避免极端 dx/dy」），但调用返回时指针已到位。
+
+### 三、输出节拍的去重条件
+`_motion_loop` 原来只在 `next_position != last_sent` 时写。相对模式下不能这么做：系统加速度会让真实落点与 `motion.x` 有偏差，而轨迹一旦停在同一整数点，这层去重会把偏差**固化**。因此相对模式**每个 tick 都调 `_write_cursor`**，由它用真实坐标判断 `dx == dy == 0`（等价但更准的判空）。代价是每 tick 多一次 `GetCursorPos`（约 2–3 µs）。
+
+### 四、rebase 与即时跟随
+- rebase 阈值仍是 `> 8.0 px`：相对模式下 `actual` 每 tick 都从真实坐标读，外部拖动会照常触发 rebuild，闭环随后把指针拉回目标（有测例覆盖）。
+- 即时跟随路径同样走 `_write_cursor`，因此自动继承开关；`_record_move` / `note_cursor_write` 只在真的发出写入时才记（相对模式下 `dx == dy == 0` 不记）。
+- `_write_cursor` 返回值由 `None` 改成 `bool`（是否发出）。
+
+### 五、埋点与前端
+- `_motion_params()` 增 `"relative_mode"` → 会话日志 `motion_params.relative_mode`，可离线区分本局是绝对还是相对输出。
+- 网页端「相对鼠标模式」开关（输出节拍下方），说明里写明**必须关闭 Windows「提高指针精确度」、指针速度保持 6/11**，否则系统按加速度曲线放大 dx/dy。
+- `web_settings.json` 已加 `"mouse_relative_mode": false`。
+
+### 六、验证
+- 新增 `tests/test_relative_mouse_mode.py` **15 项**：默认关闭 / 设置往返 / 埋点字段；绝对路径的 `SetCursorPos` + 归一化值不变、不发相对事件；相对路径只发 `MOUSEEVENTF_MOVE`、`dx == dy == 0` 不发、1800 px 拆 8 拍且一次到位、对角保持方向、`GetCursorPos` 失败抛 `OSError`；真实工作线程闭环到位、到位后安静、外部拖动后自行恢复、即时跟随路径同样只发相对位移。
+- **287 项全绿**（原 272 + 15），`py_compile` 通过。
+- 全程 mock `user32`，测试期间不写真实指针。
+
+**待实机确认**：相对模式在 250 Hz 下的实际落点误差（取决于系统指针加速设置与游戏自身的 raw input 处理）；以及是否需要给相对模式单独标定 rebase 阈值。
