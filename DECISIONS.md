@@ -1449,3 +1449,54 @@ elif self._dialog_closed(frame, t):      # 里面就一条 t - _last_dets_t > MA
 ### 五、未闭合
 - **首帧 3145 ms 本身归因未定**：离线隔离测试里，预热后首次 512×768 的 eager 只要 18–31 ms、捕图 97–116 ms，**形状不匹配解释不了 3.1 s**。同进程 `warmup_ms` 也从平时的 1580–1737 ms 涨到 2870 ms，指向**开局瞬间整机/GPU 争用**（`cpu 2841 / wait 316`，含驱动自旋等待）。待下一局用 `stage_ms.cpu` 复核：若仍出现「一帧 2–3 s 且 cpu 占绝大部分」，就是争用而非形状。
 - **reset 之后为何 17 s 都没能重捕**：`BaselineTracker` 在 ACQUIRE 阶段没再认出石盘（`arena None`、`phase none`）。按本修法不会再进这个状态，但「游戏中途掉出 TRACK 能否重捕」仍是个独立的鲁棒性缺口，未验证。
+
+---
+
+## D-045：22:49 局「还是锁死」——不是首帧慢，而是**每帧 134 个不可用的检出框**把「空检出」的时间门顶住了，跟踪器永远停在 COAST
+
+**日期**：2026-12-01
+**状态**：已实施（`tracker/yolo_tracker.py`），回归 **264 项**（新增 14 项）
+
+### 一、现象与实测
+| 项 | 值 |
+| --- | --- |
+| 帧数 / 时长 | 299 帧 / 13.8 s，`frames_with_target 1` |
+| 模式 | COUNTDOWN 1 / LOST 1 / **ACQUIRE 5** / **COAST 291** |
+| 候选框 | 第 1 帧 **16 个**（`center_probe.size 118×131`，白色质心 → COUNTDOWN）；**第 2 帧起恒为 0** |
+| `identity_info` | `decoy_ids` **134 / 114 / 102 / 100 / 92 … 125** 个（逐帧变化），`box_ids` 长度与之相同 |
+| `point_motion_support` | 全部点**恒为 6.305116853596367e-16** |
+| `initial_target_coverage` | 白点观测到 **51** 次后在 t=2.34 s 停（倒计时结束、目标变透明，属正常），`yolo_matched_observations` 停在 **1** |
+| `inference` | `fp16-graph`、`shape [512,768]`、`captures 2`、**`fallbacks 0`**、`warm_shapes [[544,768],[512,768]]`、`warmup_ms 2863` |
+| 首帧 `stage_ms.yolo` | **46.6 ms**（不是 D-042/D-044 那种 1.6–3.1 s） |
+
+预热、首帧、形状绑定全部正常 —— **这一局和 D-042/D-044 完全不是同一个故障**。
+
+### 二、病根：`len(dets) > 0` 被当成了「画面正常」
+`decoy_ids` 的长度就是**当帧检出框数**（`background_identity.update` 里 `ids=[None]*len(boxes)`），所以那 291 帧每帧都有 **92–134 个框**；但 `candidate_snapshot` 把它们**全部丢掉**（要么坐标非有限，要么取整后退化），所以日志里 `candidates: []`。三条独立证据指向「坐标非有限」：
+
+1. `usable=0` 但 `n=134` —— 框存在却一个都过不了 `isfinite` / 边长 ≥1 px；
+2. 所有点的 `motion_support` **完全相同**（6.3e-16）—— `features` 全 NaN 时模型输出饱和成同一个常数；
+3. `decoy_scores` 全 0、`decoy_ids` 全 null —— `background.update` 的 `good` 过滤器要求 `min(sizes) > reach*0.35`，NaN 比较恒 False → 没有任何 anchor 匹配成功。
+
+于是旧代码里：
+```python
+dets = self.detector.detect(arena)
+if len(dets):
+    self._last_dets_t = t          # ← 134 个垃圾框也刷新
+elif self._empty_timeout(t):       # ← 永远进不来
+```
+`_empty_timeout` 只在 `len(dets)==0` 时被问到，所以「2.5 秒没有任何可用信息」这条保护**从未生效**；`_associate` 里 `best['j']` 恒为 None → `mode='COAST'` 一路 `decoder.coast()`，目标点冻在 `(315.4, 215.1)`，鼠标不动 14 秒。组合路径这边也自认为健康：`_detect_graph` 没抛异常，`fallbacks` 自然是 0。
+
+### 三、修法（两处，都在「判可用性」上，不动任何控制/追踪算法）
+1. **`usable_dets(dets, h, w)`**（模块级）：坐标有限 + 边长 ≥1 px + 与 arena 有交集才算一个可用框。
+2. **检测器逐帧审计**（`YoloShapeDetector._audit_dets`）：组合档下半精度时，**连续两帧** `n>0 && usable==0` → 调 `_note_graph_failure("检出全部不可用…已回退 fp32")`，下一帧 `_rebuild_fp32()` 重建 fp32 模型继续跑。同时把 `{"n","usable","finite","x","y"}` 写进 `inference_status()['dets']`（逐帧落进 `identity_diagnostics.inference`），下次出问题日志里直接有证据。`n==0`（闪白/真空）**不算**故障，不计数。
+3. **跟踪器看门狗**：`_last_dets_t` 改为只在**有可用框**时刷新；新增 `_unusable_frames` / `_last_usable_t`，当「有框但全不可用」**≥15 帧且超过 1.5 s** 时走 `_close_frame(need_frames=1)` 重捕获（reset → ACQUIRE），而不是永远 COAST。帧数与时间两个条件都满足才动手，避免一帧抖动翻脸。
+
+### 四、验证
+- **264 项全绿**，新增 `tests/test_unusable_detections.py` 14 项：`usable_dets` 6 项（正常/非有限/退化/全在外/mixed/None）、审计 5 项（两帧回退、好帧清零、空帧不算故障、fp32 不重建、`status['dets']` 暴露统计）、看门狗 3 项（无限 COAST 变重捕获、短促抖动不重置、可用帧清零）。
+- **行为不变性**：`compare_yolo_precision.py run --video cycle_00065.avi` 900 帧与 D-039 fp32 记录逐帧比对：mode 不同 **0** 帧、目标点最大差 **0.0000 px**、框数不同 **0** 帧。
+- `py_compile` 全通过。
+
+### 五、未闭合
+- **134 个非有限框的成因未定**。已排除：预热/首帧（46.6 ms 正常）、形状绑定（`captures 2`、`fallbacks 0`、`warm_shapes` 两组都对）、离屏复现（当前代码用 `cycle_00065.avi` 连续 40 帧、含非连续视图切片，0 个坏帧）。下一局的 `inference.dets` 会直接给出 `n/usable/finite/x/y`：若 `finite=0` 就是 NaN/inf 实锤，若 `finite=n` 则说明是几何越界，两条路的下一步不同。
+- 若回退 fp32 后仍然 `usable 0`，那就不是组合路径的问题，而是「这一帧画面本身检不出东西」——看门狗会每 ~1.5 s 重捕获一次，鼠标会顿但不会死锁。

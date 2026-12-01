@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-01（D-044）
+最后更新：2026-12-01（D-045）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +19,14 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-01，D-044）：21:51 局「卡一下然后锁死」的真凶不是首帧慢本身，而是「首帧慢 → 被判成对话框已关闭 → reset 回 ACQUIRE」。已修，并补了第二个预热形状。**
+- **本轮（2026-12-01，D-045）：22:49 局「还是锁死」——不是首帧慢，而是每帧 92–134 个不可用的检出框把「空检出」时间门顶住了，跟踪器永远停在 COAST。**
+  - **这次和 D-042/D-044 不是同一个故障**：首帧 `stage_ms.yolo` 只有 **46.6 ms**，`fp16-graph`、`shape [512,768]`、`captures 2`、`fallbacks 0`、两组 `warm_shapes` 全在 —— 预热与形状绑定都正常。
+  - **现象**：第 1 帧 16 候选（白色质心 → COUNTDOWN），第 2 帧起候选恒 0；COUNTDOWN 1 / LOST 1 / ACQUIRE 5 / **COAST 291**；`frames_with_target 1`；目标冻在 `(315.4, 215.1)` 14 秒。
+  - **病根（三条独立证据）**：`decoy_ids` 长度 = 当帧检出框数 → 每帧 **92–134 个框**，但全被 `candidate_snapshot` 丢掉；所有点 `motion_support` **恒为 6.305e-16**（特征全 NaN → 输出饱和）；`decoy_scores` 全 0、`decoy_ids` 全 null。于是 `if len(dets): _last_dets_t = t` 被垃圾框一路刷新，**只在 `len(dets)==0` 时才问的 `_empty_timeout` 从未生效** → 永远 `_associate` 里 `best['j'] is None` → COAST。
+  - **修法**：① `usable_dets()`（有限 + 边长 ≥1 px + 与 arena 交集）；② 检测器逐帧审计，组合档下连续两帧 `n>0 && usable==0` → **自动回退 fp32**，并把 `{n,usable,finite,x,y}` 写进 `inference_status()['dets']`；③ `_last_dets_t` 只认可用框，新增「全不可用 ≥15 帧且 >1.5 s」看门狗 → 重捕获。
+  - **验证**：**264 项全绿**（新 `tests/test_unusable_detections.py` 14 项）；900 帧离线回放与 D-039 fp32 记录逐帧全同（0 帧模式差、0.0000 px、0 帧框数差）。
+  - **接手第一件事**：再跑一局 `LIE_YOLO_GRAPH=1`，看 `identity_info.inference` 两个字段——`mode` 有没有从 `fp16-graph` 变成 `fp32-eager`（变了就是组合路径输出垃圾，`error` 会写「检出全部不可用」），以及 `dets` 的 `{n, usable, finite, x, y}`。**`finite=0` ⇒ NaN/inf 实锤；`finite=n` ⇒ 几何越界**，两条路下一步不同。
+- **上轮（2026-12-01，D-044）：21:51 局「卡一下然后锁死」的真凶不是首帧慢本身，而是「首帧慢 → 被判成对话框已关闭 → reset 回 ACQUIRE」。已修，并补了第二个预热形状。**
   - **三局事实**：同一进程（pid 27064），全部 `fp16-graph`、`fallbacks 0`。失败局只留下 **7 帧**诊断，之后 260 行空诊断、`dialog_roi null`、`infer_ms 1.4`（连 YOLO 都不跑），17 秒鼠标不动；另两局正常（COUNTDOWN 158/TRACK 199、COUNTDOWN 59/TRACK 229）。
   - **病根（可复现于日志）**：首帧 `stage_ms.yolo 3145.5 ms`（`cpu 2841.6`），第 2 帧时间戳 3.32 s。旧 `_dialog_closed` 在**检测之前**判 `t - _last_dets_t > 2.5 s` → 第 2 帧 LOST、第 3 帧 `reset()` → ACQUIRE。**一帧卡顿就自毁。D-042 的 20:55 局是同一个机制。**
   - **修法**：① `_dialog_closed` 拆成 `_chrome_changed`（内容证据）+ `_empty_timeout`（时间门），时间门只在 `len(dets)==0` 时才判，空检出路径 `need_frames=1`；② `WARM_ROIS = ((432,646),(422,636))` 两个形状都预热（`warm_shapes` 进 `inference_status()`）——三局 arena 都是 636×422~424 → **512×768，正是原来漏掉的那个**。

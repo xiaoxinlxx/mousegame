@@ -3,7 +3,16 @@
 最后更新：2026-12-01
 
 ## 已完成
-### 本次：21:51 局「卡一下然后锁死」的真凶是**首帧慢触发了「对话框已关闭」误判**——一帧卡顿就把跟踪器 reset 回 ACQUIRE（D-044）
+### 本次：22:49 局「还是锁死」——不是首帧慢，而是**每帧 92–134 个不可用的检出框**顶住了「空检出」时间门，跟踪器永远停在 COAST（D-045）
+- **和 D-042/D-044 完全不是同一个故障**：首帧 `stage_ms.yolo` 只有 **46.6 ms**，`fp16-graph`、`shape [512,768]`、`captures 2`、`fallbacks 0`、`warm_shapes` 两组都在 —— 预热和形状绑定都正常工作。
+- **现象**：第 1 帧 16 个候选（白色质心 → COUNTDOWN），**第 2 帧起候选恒为 0**；模式 COUNTDOWN 1 / LOST 1 / ACQUIRE 5 / **COAST 291**；`frames_with_target 1`；目标冻在 `(315.4, 215.1)`。
+- **病根**：`decoy_ids` 长度就是当帧检出框数 —— 那 291 帧每帧都有 **92–134 个框**，但全部被 `candidate_snapshot` 丢掉（坐标非有限/退化）。三条独立证据：`usable=0` 而 `n=134`；所有点的 `motion_support` **恒为 6.305e-16**（特征全 NaN → 输出饱和）；`decoy_scores` 全 0、`decoy_ids` 全 null（NaN 比较恒 False，anchor 一个都匹配不上）。于是 `if len(dets): _last_dets_t = t` 被垃圾框一路刷新，`_empty_timeout`（只在 `len(dets)==0` 时才问）**从未生效**。
+- **修法 1**：`usable_dets()`（有限 + 边长 ≥1 px + 与 arena 有交集）；检测器逐帧审计，组合档下**连续两帧** `n>0 && usable==0` → 自动回退 fp32 并重建模型；`inference_status()['dets']` 记 `{n, usable, finite, x, y}`，下次出问题日志里直接有证据。`n==0`（闪白）不算故障。
+- **修法 2**：`_last_dets_t` 只在**有可用框**时刷新；新增「有框但全不可用 ≥15 帧且 >1.5 s」看门狗 → `_close_frame` 重捕获，而不是永远 COAST。
+- **验证**：**264 项全绿**（新 `tests/test_unusable_detections.py` 14 项）；900 帧离线回放与 D-039 fp32 记录逐帧全同（mode 0 帧差、目标点 0.0000 px、框数 0 帧差）。
+- **未闭合**：134 个非有限框的**成因未定**。已排除预热/首帧/形状绑定/离线复现（40 帧 0 坏帧）。下一局看 `inference.dets.finite`：=0 就是 NaN/inf 实锤，=n 则是几何越界，两条路不同。
+
+### 上次：21:51 局「卡一下然后锁死」的真凶是**首帧慢触发了「对话框已关闭」误判**——一帧卡顿就把跟踪器 reset 回 ACQUIRE（D-044）
 - **三局同一进程**（pid 27064），共用 `warmup_ms 2870.5`；失败局只有 **7 帧**诊断，之后 260 行全是空诊断、`dialog_roi null`、`infer_ms 1.4`（连 YOLO 都不跑）——17 秒鼠标不动就是这个。
 - **首帧 `stage_ms.yolo = 3145.5 ms`**（`cpu 2841.6` / `wait 315.9`），第 2 帧时间戳直接跳到 **3.32 s**。旧 `_dialog_closed` 在**检测之前**用 `t - _last_dets_t > 2.5` 判关 → 第 2 帧 LOST、第 3 帧 `reset()` → ACQUIRE。**这一条把「我们自己造成的卡顿」当成了「画面给我们的证据」。** D-042 的 20:55 局（409 帧 ACQUIRE/LOST）是同一个机制。
 - **修法 1**：`_dialog_closed` 拆成 `_chrome_changed`（只看标题栏/说明栏内容）+ `_empty_timeout`（时间门），时间门**只在 `len(dets)==0` 时**才允许判；标题栏路径保持「连续两帧」不变。

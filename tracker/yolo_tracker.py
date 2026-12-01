@@ -113,6 +113,33 @@ MAX_EMPTY_SEC = 2.5
 REGISTER_MAX_WIDTH = 1100
 # 残差参考帧至少早于当前帧这么久，使残差强度与采集帧率无关
 RESIDUAL_MIN_DT = 0.028
+# 检出框「全都不堪用」（NaN / 退化 / 全在 arena 外）持续这么久，说明检测输出坏了，
+# 而不是「没东西可检」：走重捕获自愈（D-045）。
+MAX_UNUSABLE_SEC = 1.5
+# 同样的判定至少要有这么多帧，避免一帧抖动就翻脸
+MIN_UNUSABLE_FRAMES = 15
+
+
+def usable_dets(dets, height: int, width: int) -> int:
+    """可用的检出框数量：坐标有限、边长 ≥ 1 px、且与 arena 有交集。
+
+    为什么要有这个函数（D-045，22:49 局）：`len(dets) > 0` 并不等于「这一帧看到了
+    东西」。那局每一帧都返回 **134 个** 坐标非有限 / 退化的框，于是
+    `_last_dets_t` 被一路刷新、`_empty_timeout` 永远不触发，跟踪器就卡在 COAST
+    里出不来（14 秒 0 个可用候选，鼠标不动）。判「有没有信息」必须判**可用性**。
+    """
+    if dets is None or len(dets) == 0:
+        return 0
+    b = np.asarray(dets, np.float32)
+    if b.ndim != 2 or b.shape[1] < 4:
+        return 0
+    b = b[:, :4]
+    ok = np.isfinite(b).all(axis=1)
+    size_w = b[:, 2] - b[:, 0]
+    size_h = b[:, 3] - b[:, 1]
+    ok &= (size_w >= 1.0) & (size_h >= 1.0)
+    ok &= (b[:, 2] >= 0.0) & (b[:, 3] >= 0.0) & (b[:, 0] <= width) & (b[:, 1] <= height)
+    return int(ok.sum())
 
 
 @dataclass(frozen=True)
@@ -215,6 +242,9 @@ class YoloShapeDetector:
         self._lb: LetterBoxer | None = None
         self._pending_fp32 = False
         self._fp32_retries = 0
+        # D-045：逐帧审计检出输出，全不可用就回退 fp32（见 `_audit_dets`）
+        self._bad_dets = 0
+        self.last_dets: dict = {}
         if self.half:
             self._install_graph()
             if self._graph is not None:
@@ -332,6 +362,9 @@ class YoloShapeDetector:
             "graph": self._graph.status() if self._graph is not None else None,
             "warmup_ms": round(float(self.warmup_ms), 1),
             "warm_shapes": [list(s) for s in self.warm_shapes],
+            # 最近一帧的检出审计（D-045）：n=原始框数 / usable=可用框数 /
+            # finite=坐标有限数 / x,y=有限框的范围。出问题时这一行就是证据。
+            "dets": dict(self.last_dets),
             "error": self.graph_error or self.warm_error or None,
         }
 
@@ -341,8 +374,39 @@ class YoloShapeDetector:
             self._pending_fp32 = False
             self._rebuild_fp32()
         if self._graph is not None:
-            return self._detect_graph(image)
-        return self._detect_predict(image)
+            dets = self._detect_graph(image)
+        else:
+            dets = self._detect_predict(image)
+        self._audit_dets(dets, image.shape[:2])
+        return dets
+
+    def _audit_dets(self, dets: np.ndarray, shape) -> None:
+        """逐帧审计：组合路径连续两帧一个可用框都没有 → 回退 fp32（D-045）。
+
+        22:49 局全程 `n=134 / 可用 0`（`decoy_ids` 134 个、候选框全被
+        `candidate_snapshot` 丢掉），`fallbacks` 却是 0 —— 组合路径自认为一切正常。
+        加这道审计后，这种状态下下一帧就会重建 fp32 模型继续跑，而不是锁死。
+        只在半精度/组合档生效：fp32 下重试没有意义（重建的还是同一个模型）。
+        """
+        h, w = int(shape[0]), int(shape[1])
+        n = int(len(dets))
+        usable = usable_dets(dets, h, w)
+        stats: dict = {"n": n, "usable": usable}
+        if n:
+            b = np.asarray(dets, np.float32)[:, :4]
+            finite = np.isfinite(b).all(axis=1)
+            stats["finite"] = int(finite.sum())
+            if finite.any():
+                stats["x"] = [round(float(b[finite, 0].min()), 1), round(float(b[finite, 2].max()), 1)]
+                stats["y"] = [round(float(b[finite, 1].min()), 1), round(float(b[finite, 3].max()), 1)]
+        self.last_dets = stats
+        if n == 0 or usable:
+            self._bad_dets = 0
+            return
+        self._bad_dets += 1
+        if self._bad_dets >= 2 and self.half:
+            self._bad_dets = 0
+            self._note_graph_failure(f"检出全部不可用（n={n}, usable=0），已回退 fp32")
 
     def _detect_graph(self, image: np.ndarray) -> np.ndarray:
         """组合路径：letterbox + tensor + forward（CUDA Graph）+ NMS。"""
@@ -410,6 +474,9 @@ class YoloShapeTracker:
         self._last_seen_t: float | None = None
         self._chrome_ref: list[np.ndarray | None] = []
         self._start_t = 0.0
+        # D-045：最近一次「有可用检出」的时间/连续不可用帧数
+        self._last_usable_t = 0.0
+        self._unusable_frames = 0
         self._closed_frames = 0
         self._last_dets_t: float | None = None
         # 候选接管者：位置、残差证据（log 比值的滑动平均）、观测次数、最后观测时间
@@ -461,6 +528,8 @@ class YoloShapeTracker:
         self._registration = PhaseRegistration(self._window)
         self._chrome_ref = self._chrome_bands(frame)
         self._start_t = t
+        self._last_usable_t = t
+        self._unusable_frames = 0
         self._acquirer = None
         self.acquired = True
         self.mode = "TRACK"
@@ -633,18 +702,34 @@ class YoloShapeTracker:
             stage["pre"] = (now_p - t_pre) * 1000.0
             t_detect = now_p
         dets = self.detector.detect(arena)
-        if len(dets):
+        if usable_dets(dets, h, w):
             self._last_dets_t = t
-        elif self._empty_timeout(t):
-            # 空检出持续 MAX_EMPTY_SEC 才判关。**必须在检测之后判**（D-044）：
-            # 21:51 局首帧 yolo 3145 ms，第二帧时间戳就跳了 3.32 s，旧代码在检测
-            # 之前用 `t - _last_dets_t > 2.5` 判关 → 第二帧 LOST、第三帧 reset 回
-            # ACQUIRE，之后再没捕获成功，鼠标锁死 17 s。
-            # 这里只需要 1 帧：条件本身已是「这一帧没框 + 已经空了两秒半」，
-            # 比原来的「连续两帧」更严（`_closed_frames` 在上面被清过 0）。
-            if prof:
-                self._close_stage(stage, t_guard, cpu_guard)
-            return self._close_frame(frame, dt, x0, y0, w, h, need_frames=1)
+            self._last_usable_t = t
+            self._unusable_frames = 0
+        elif len(dets) == 0:
+            if self._empty_timeout(t):
+                # 空检出持续 MAX_EMPTY_SEC 才判关。**必须在检测之后判**（D-044）：
+                # 21:51 局首帧 yolo 3145 ms，第二帧时间戳就跳了 3.32 s，旧代码在检测
+                # 之前用 `t - _last_dets_t > 2.5` 判关 → 第二帧 LOST、第三帧 reset 回
+                # ACQUIRE，之后再没捕获成功，鼠标锁死 17 s。
+                # 这里只需要 1 帧：条件本身已是「这一帧没框 + 已经空了两秒半」，
+                # 比原来的「连续两帧」更严（`_closed_frames` 在上面被清过 0）。
+                if prof:
+                    self._close_stage(stage, t_guard, cpu_guard)
+                return self._close_frame(frame, dt, x0, y0, w, h, need_frames=1)
+        else:
+            # 有框但一个都用不了（NaN / 退化 / 全在 arena 外）。**这不是「对话框关闭」**
+            # ——画面还在，是检测输出坏了。22:49 局每帧 134 个这样的框，`_last_dets_t`
+            # 被一路刷新，`_empty_timeout` 永远不触发，于是 291 帧全在 COAST、鼠标不动。
+            # 这里单独计时，够久就按「本轮已废」重捕获，让状态机还有机会恢复（D-045）。
+            self._unusable_frames += 1
+            if (self._unusable_frames >= MIN_UNUSABLE_FRAMES
+                    and t - self._last_usable_t > MAX_UNUSABLE_SEC):
+                self._unusable_frames = 0
+                self._last_usable_t = t
+                if prof:
+                    self._close_stage(stage, t_guard, cpu_guard)
+                return self._close_frame(frame, dt, x0, y0, w, h, need_frames=1)
         if prof:
             now_p = time.perf_counter()
             stage["yolo"] = (now_p - t_detect) * 1000.0
