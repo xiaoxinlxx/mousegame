@@ -13,6 +13,7 @@
   "mouse_feedforward_lead_ms": 20,
   "mouse_error_tier_enabled": false,
   "mouse_target_coast_ms": 100,
+  "mouse_target_filter_ms": 0,
   "mouse_bezier_settle_px": 4.5,
   "mouse_bezier_hold_px": 2.0,
   "mouse_bezier_hold_exit_px": 4.0,

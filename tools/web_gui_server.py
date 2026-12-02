@@ -1385,6 +1385,12 @@ HTML_PAGE = """<!DOCTYPE html>
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div id="row-mouse-target-filter" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-mouse-target-filter">目标低通：<span id="mouse-target-filter-value">关闭</span>
+                        <span class="switch-desc">对识别目标做一阶平滑，去掉 16–50 fps 采样与框中心抖动带来的「抽」。实测 4 局真人在 40 ms 尺度的急转（&gt;45°）占比 0.00–0.02，我们现状 0.12；<b>damped + 80 ms</b> 可降到 0.017，落进真人区间，代价是跟随误差 p50 约 7→12 px。想更像人就开，想更准就关</span></label>
+                    <input type="range" id="inp-mouse-target-filter" min="0" max="160" step="10" value="0"
+                           style="width: 100%;" oninput="updateTargetFilterLabel()" onchange="saveSettings()">
+                </div>
                 <div class="switch-row" style="margin-left: 30px;">
                     <div class="switch-label">
                         <label for="chk-mouse-pause">停—动节奏</label>
@@ -1721,6 +1727,11 @@ HTML_PAGE = """<!DOCTYPE html>
             document.getElementById('mouse-target-coast-value').textContent = value === 0 ? '关闭' : (value + ' ms');
         }
 
+        function updateTargetFilterLabel() {
+            const value = Number(document.getElementById('inp-mouse-target-filter').value) || 0;
+            document.getElementById('mouse-target-filter-value').textContent = value === 0 ? '关闭' : (value + ' ms');
+        }
+
         function updateMouseBackendStatus(runtime) {
             const elem = document.getElementById('mouse-backend-status');
             if (!elem) return;
@@ -1784,6 +1795,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 updateFeedforwardLeadLabel();
                 const coastMs = Number(data.mouse_target_coast_ms);
                 document.getElementById('inp-mouse-target-coast').value = Number.isFinite(coastMs) ? Math.max(0, Math.min(200, coastMs)) : 80;
+                const filterMs = Number(data.mouse_target_filter_ms);
+                document.getElementById('inp-mouse-target-filter').value = Number.isFinite(filterMs) ? Math.max(0, Math.min(160, filterMs)) : 0;
+                updateTargetFilterLabel();
                 updateTargetCoastLabel();
                 const abcRate = Number(data.mouse_abcurves_time_rate);
                 document.getElementById('inp-mouse-abcurves-rate').value = Number.isFinite(abcRate) ? Math.max(0.5, Math.min(8.0, abcRate)) : 2.5;
@@ -1820,6 +1834,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 mouse_target_smooth_ms: Math.max(0, Math.min(120, Number(document.getElementById('inp-mouse-bezier-smooth').value) || 0)),
                 mouse_bezier_profile: String(document.getElementById('inp-mouse-bezier-profile').value || '').trim(),
                 mouse_target_coast_ms: Math.max(0, Math.min(200, Number(document.getElementById('inp-mouse-target-coast').value) || 0)),
+                mouse_target_filter_ms: Math.max(0, Math.min(160, Number(document.getElementById('inp-mouse-target-filter').value) || 0)),
                 mouse_abcurves_time_rate: Math.max(0.5, Math.min(8.0, Number(document.getElementById('inp-mouse-abcurves-rate').value) || 2.5)),
                 mouse_abcurves_catchup_gain: Math.max(0, Math.min(20, Number(document.getElementById('inp-mouse-abcurves-catchup').value) || 0)),
                 replay_record_enabled: document.getElementById('chk-replay-record').checked,

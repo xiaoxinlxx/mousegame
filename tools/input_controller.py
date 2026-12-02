@@ -185,6 +185,13 @@ class SettingsManager:
         "mouse_bezier_hold_exit_px": 0.0,
         "mouse_bezier_hold_max_speed": 150.0,
         "mouse_target_smooth_ms": 40.0,
+        # 目标低通（D-050）：对「提交给轨迹后端的目标点」做一阶低通，0 = 关闭。
+        # 实测依据（4 局 250 Hz 真人录制 vs 机器人 250 Hz 重放）：真人 40 ms 尺度的
+        # 相对速度突变 dv/v 0.31–0.41、>45° 急转占比 0.00–0.02；我们现状（damped 1.8×）
+        # 是 0.52 / 0.119。damped + 80 ms 低通 → 0.33 / 0.017，落进真人区间。
+        # 代价：对「含检测噪声的目标」的跟随误差 p50 7.0→12.4 px、p90 22.3→29.8 px
+        # （对着 80 ms 平滑后的目标当代理真值算，误差 2.9→6.3 px）。默认关闭。
+        "mouse_target_filter_ms": 0.0,
         # 真人画像（human_profile.json 路径）。空 = 不启用；只在 bezier 后端生效。
         "mouse_bezier_profile": "",
         # 输出节拍（D-035）：250 Hz ≈ 每 4 ms 一次位移，对齐真人 250 Hz 录制；
@@ -436,6 +443,12 @@ class MouseFollower:
     # 的整屏跳变（即时跟随路径需要「一次调用就到位」，否则同目标会被去重吞掉）。
     RELATIVE_MAX_STEPS = 16
 
+    # 目标低通（D-050）：单帧目标跳变超过该值视为「换目标/场景切换」，直接重置滤波器，
+    # 否则会花 ~3τ 才追上，表现成开局的假滞后。
+    TARGET_FILTER_RESET_PX = 60.0
+    # 目标停更超过该时长再恢复时同样重置（中间很可能换了目标）。
+    TARGET_FILTER_RESET_S = 0.5
+
     def __init__(self, settings_manager: SettingsManager) -> None:
         self.settings_manager = settings_manager
         self.lock = threading.Lock()
@@ -461,6 +474,9 @@ class MouseFollower:
         self._pause: PauseSchedule | None = None
         self._pause_key: tuple | None = None
         self._pause_t0 = 0.0
+        # D-050：目标低通状态（None = 尚未初始化或已关闭）。
+        self._filtered_target: tuple[float, float] | None = None
+        self._filter_ts = 0.0
         # 阶段 C：目标速度估计（屏幕 px/s）与短时丢失外推状态。
         self.target_velocity: tuple[float, float] = (0.0, 0.0)
         self._target_change_ts = 0.0
@@ -477,6 +493,50 @@ class MouseFollower:
             return max(0.5, min(float(self.settings_manager.get("mouse_motion_speed", 1.0)), 2.0))
         except (TypeError, ValueError):
             return 1.0
+
+    def _target_filter_s(self) -> float:
+        """目标低通时间常数（秒）。0 = 关闭，保持逐帧直给。"""
+        try:
+            ms = float(self.settings_manager.get("mouse_target_filter_ms", 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, min(ms, 300.0)) / 1000.0
+
+    def _filter_target(self, target: tuple[int, int]) -> tuple[int, int]:
+        """对目标点做一阶低通（D-050）；关闭或需重置时原样返回。
+
+        存在意义：识别帧率只有 16–50 fps，且框中心逐帧抖动 1–2 px。把每个采样点
+        原样交给轨迹后端，输出会在 40 ms 尺度上出现真人不会有的急转（实测 >45°
+        急转占比 0.119，真人是 0.00–0.02）。低通之后这两项落进真人区间，代价是
+        对「含噪声的目标」的跟随误差变大。
+        """
+        tau = self._target_filter_s()
+        if tau <= 0.0:
+            self._filtered_target = None
+            return target
+        now = time.perf_counter()
+        prev = self._filtered_target
+        if prev is None:
+            self._filtered_target = (float(target[0]), float(target[1]))
+            self._filter_ts = now
+            return target
+        dt = now - self._filter_ts
+        if (dt > self.TARGET_FILTER_RESET_S
+                or math.hypot(target[0] - prev[0], target[1] - prev[1]) > self.TARGET_FILTER_RESET_PX):
+            # 换目标 / 场景切换 / 长时间无目标：直接吸附，不做低通。
+            self._filtered_target = (float(target[0]), float(target[1]))
+            self._filter_ts = now
+            return target
+        alpha = dt / (tau + dt)
+        fx = prev[0] + (float(target[0]) - prev[0]) * alpha
+        fy = prev[1] + (float(target[1]) - prev[1]) * alpha
+        self._filtered_target = (fx, fy)
+        self._filter_ts = now
+        return (int(round(fx)), int(round(fy)))
+
+    def _reset_target_filter(self) -> None:
+        self._filtered_target = None
+        self._filter_ts = 0.0
 
     def _output_hz(self) -> float:
         """工作线程的输出节拍（Hz）。120 = D-034 之前的旧行为。"""
@@ -674,6 +734,8 @@ class MouseFollower:
             "pause": self._pause_snapshot(),
             # D-049：会话日志据此区分本局输出是绝对坐标还是相对位移。
             "relative_mode": self._relative_mode_enabled(),
+            # D-050：目标低通时间常数（ms），0 = 关闭。
+            "target_filter_ms": round(self._target_filter_s() * 1000.0, 1),
         }
 
     def _pause_snapshot(self) -> dict:
@@ -787,6 +849,7 @@ class MouseFollower:
             self.pending_target = None
             self.target_velocity = (0.0, 0.0)
             self._target_change_ts = 0.0
+            self._reset_target_filter()
             self.move_count = 0
             self.failed_backend = None
             self.last_motion_error = None
@@ -802,6 +865,7 @@ class MouseFollower:
             self.last_target_screen = None
             self.pending_target = None
             self.target_velocity = (0.0, 0.0)
+            self._reset_target_filter()
             self.condition.notify_all()
 
     def _relative_mode_enabled(self) -> bool:
@@ -1044,6 +1108,10 @@ class MouseFollower:
             u32.ClientToScreen(hwnd, ctypes.byref(point))
             target = (point.x, point.y)
             humanized = bool(self.settings_manager.get("mouse_humanized_enabled", True))
+            if humanized:
+                # D-050：只在拟人链路上低通。即时跟随（humanized=False）本来就是
+                # 「不做拟人」，再滤一遍只会变成凭空滞后。
+                target = self._filter_target(target)
 
             with self.condition:
                 if self.last_target_screen == target and (not humanized or self.pending_target is not None):
