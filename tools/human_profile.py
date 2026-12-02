@@ -58,6 +58,15 @@ GROUP_OF = {
     "NE": "对角", "NW": "对角", "SE": "对角", "SW": "对角",
 }
 
+# 连续跟随签名的口径（D-051）。这些值一旦改动，跨局/跨版本的数字就不可比，
+# 历史记录里的绝对值也会失效——改之前先想清楚要不要兼容。
+FOLLOW_SCALE_S = 0.040          # 「40 ms 尺度」：重采样步长，不是帧率
+FOLLOW_SPEED_LO = 100.0         # 只在这段速度上比加速度/转向（px/s）
+FOLLOW_SPEED_HI = 250.0
+FOLLOW_MICRO_LO_S = 0.032       # 微停顿下界：小于它算正常采样间隔
+FOLLOW_MICRO_HI_S = 0.600       # 微停顿上界：超过它是真的离开（看下一帧/走神）
+FOLLOW_MIN_EVENTS = 10          # 少于这个采样量算不出任何统计
+
 # 切段默认参数。idle_gap 取 150 ms：真人瞄准途中的自然停顿通常 < 80 ms，
 # 而「到了在等下一帧/等按钮亮」通常 > 200 ms，150 ms 分得开。
 DEFAULT_PARAMS = {
@@ -803,14 +812,56 @@ def _stationary_jitter(stroke: Stroke) -> float | None:
     return jitter(np.column_stack([xs, ys]))
 
 
+def build_follow_profile(events: Sequence[tuple[float, float, float, str]],
+                         params: dict | None = None, header: dict | None = None,
+                         reasons: dict | None = None) -> dict:
+    """连续跟随录制的画像：只有签名，没有生成器（D-051）。
+
+    `generator` 故意留空——`BezierMotion.apply_profile()` 见到空生成器会自己卸下画像
+    （`if not self._profile_pooled: self._profile = None`）。所以就算有人把这份 JSON
+    配到 `mouse_bezier_profile` 上，也不会悄悄拿兜底参数去动鼠标。
+    """
+    p = dict(DEFAULT_PARAMS)
+    p.update(params or {})
+    sig = follow_signature(events, scale_s=float(p.get("follow_scale_s", FOLLOW_SCALE_S)))
+    counts = {
+        "events": len(events),
+        "clicks_used": 0,
+        "strokes_used": 0,
+        "submoves_used": 0,
+        "strokes_discarded": sum((reasons or {}).values()),
+        "reasons": dict(sorted((reasons or {}).items(), key=lambda kv: -kv[1])),
+        "fallback": "follow",
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "follow",
+        "created_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "source": dict(header or {}),
+        "params": p,
+        "counts": counts,
+        "signature": sig,
+        "pooled": {},
+        "by_direction": {},
+        "by_group": {},
+        "generator": {},
+        "note": "连续跟随签名（本局没有点击，菲茨前提不成立）。只用于对照/A-B，"
+                "不含可喂给 BezierMotion 的生成器参数。",
+    }
+
+
 def build_from_strokes(strokes: Sequence[Stroke], params: dict | None = None,
                        header: dict | None = None, reasons: dict | None = None,
-                       event_count: int = 0) -> dict:
+                       event_count: int = 0,
+                       events: Sequence[tuple[float, float, float, str]] | None = None) -> dict:
     """切段之后的全部统计。
 
     统计单元是**子动作**（`split_submovements`），不是点击：一次「甩过去→停一下→
     微调→点下去」在数据里是一个 Stroke，但它是两个动作。混在一起算，同距离的
     耗时会散到 2 倍以上，菲茨截距被压成负数。
+
+    `events` 是可选的原始事件流：一个子动作都切不出来时（真人打这个游戏**从不点击**），
+    自动改出连续跟随签名（D-051）。不传 events 时行为与以前完全一致。
     """
     p = dict(DEFAULT_PARAMS)
     p.update(params or {})
@@ -853,6 +904,11 @@ def build_from_strokes(strokes: Sequence[Stroke], params: dict | None = None,
     reasons = dict(reasons or {})
     if dropped:
         reasons["子动作不足"] = reasons.get("子动作不足", 0) + dropped
+
+    if not rows and events:
+        # 一整个子动作都没有：不是录坏了，是这个游戏不点击。改出连续跟随签名，
+        # 而不是交一份空画像回去让调用方自己猜。
+        return build_follow_profile(events, p, header, reasons)
 
     pooled = aggregate(rows, radius)
     if rows:
@@ -904,11 +960,12 @@ def build_from_strokes(strokes: Sequence[Stroke], params: dict | None = None,
 def build_profile(events: Sequence[tuple[float, float, float, str]],
                   params: dict | None = None,
                   header: dict | None = None) -> dict:
-    """单文件：切段 → 统计。"""
+    """单文件：切段 → 统计。切不出段落时自动转连续跟随签名（D-051）。"""
     p = dict(DEFAULT_PARAMS)
     p.update(params or {})
     seg = segment_strokes(events, p)
-    return build_from_strokes(seg.strokes, p, header, seg.reasons, len(events))
+    return build_from_strokes(seg.strokes, p, header, seg.reasons, len(events),
+                              events=events)
 
 
 # ---------------------------------------------------------------- 生成
@@ -1072,7 +1129,53 @@ def _fmt(v, digits: int = 2) -> str:
     return "—" if v is None else f"{v:.{digits}f}"
 
 
+def _pct(v, digits: int = 1) -> str:
+    return "—" if v is None else f"{v * 100:.{digits}f}%"
+
+
+def _print_follow_report(profile: dict) -> None:
+    """连续跟随签名的报表（D-051）。刻意不用菲茨那一套词，免得看着像瞄准画像。"""
+    src = profile.get("source") or {}
+    counts = profile.get("counts") or {}
+    sig = profile.get("signature") or {}
+    print(f"来源: {src.get('source_file', '?')}  事件 {counts.get('events', 0)}  "
+          f"时长 {_fmt(sig.get('duration_s') or src.get('duration_s'), 1)} s")
+    print("类型: 连续跟随签名（本局没有点击 → 菲茨前提不成立，不出瞄准参数）")
+    if not sig:
+        print("\n有效采样不足，算不出签名——录制是不是太短，或者鼠标一直没动？")
+        return
+    gap = sig.get("gap_ms") or {}
+    step = sig.get("step_px") or {}
+    mp = sig.get("micro_pause") or {}
+    aw = sig.get("away") or {}
+    sc = sig.get("scale_40ms") or {}
+    print(f"事件率 {_fmt(sig.get('rate_hz'), 1)} /s   "
+          f"采样间隔 p50={_fmt(gap.get('p50'), 1)} p90={_fmt(gap.get('p90'), 1)} "
+          f"p99={_fmt(gap.get('p99'), 1)} ms")
+    print(f"步长   p50={_fmt(step.get('p50'))} px  p90={_fmt(step.get('p90'))} px  "
+          f"1px {_pct(step.get('frac_eq_1'))} / 2px {_pct(step.get('frac_eq_2'))} / "
+          f"3px {_pct(step.get('frac_eq_3'))}")
+    print(f"微停顿 32–600 ms：{_fmt(mp.get('per_s'))} 次/s（共 {mp.get('n', 0)} 次），"
+          f"中位 {_fmt(mp.get('p50_ms'), 1)} ms，占时长 {_pct(mp.get('share'))}")
+    print(f"真离开 >600 ms：{aw.get('n', 0)} 次（{_fmt(aw.get('per_s'))} 次/s）")
+    if sc.get("n"):
+        lo, hi = sc.get("speed_range") or (0, 0)
+        print(f"40 ms 尺度（{lo:.0f}–{hi:.0f} px/s 匹配，n={sc['n']}）"
+              f"  dv/v={_fmt(sc.get('dv_over_v_mean'), 3)}"
+              f"（中位 {_fmt(sc.get('dv_over_v_p50'), 3)}）"
+              f"  >45° 急转={_pct(sc.get('turn_gt45_share'))}")
+    else:
+        print("40 ms 尺度：匹配速度的样本不足（匀速段太短或录制太短）")
+    if sig.get("jitter_px") is not None:
+        print(f"抖动   {_fmt(sig.get('jitter_px'))} px（250 Hz 原始）")
+    print("\n注意：这份 JSON 的 generator 是空的，不能当 human_profile.json 用；"
+          "\n  用途是拿同一套口径去比机器人，不是给 bezier 后端喂参数。")
+
+
 def print_report(profile: dict) -> None:
+    if (profile.get("mode") or "").lower() == "follow":
+        _print_follow_report(profile)
+        return
     src = profile.get("source") or {}
     counts = profile.get("counts") or {}
     print(f"来源: {src.get('source_file', '?')}  事件 {counts.get('events', 0)}  "
@@ -1163,6 +1266,15 @@ def _resample(t: np.ndarray, P: np.ndarray, fps: float) -> tuple[np.ndarray, np.
     return grid - grid[0], np.column_stack([x, y])
 
 
+def _clean_series(events: Sequence[tuple[float, float, float, str]]
+                  ) -> tuple[np.ndarray, np.ndarray]:
+    """取 (t, P) 并去掉非严格递增的采样（同一毫秒的重复事件会让 dt=0）。"""
+    t = np.array([e[0] for e in events], float)
+    P = np.array([[e[1], e[2]] for e in events], float)
+    keep = np.concatenate([[True], np.diff(t) > 0])
+    return t[keep], P[keep]
+
+
 def analyze_trace(events: Sequence[tuple[float, float, float, str]], fps: float = 19.5) -> dict:
     """连续拖拽 / 追踪录制的运动统计（不做菲茨——这不是「一次瞄准」）。
 
@@ -1172,11 +1284,8 @@ def analyze_trace(events: Sequence[tuple[float, float, float, str]], fps: float 
       250 Hz 下每步只有 2 px，像素量化的方向噪声会淹没真实曲率（同一段轨迹在
       250 Hz 上量出 1090°/100px，在 19.5 fps 上只有 59）。跨来源比必须统一帧率。
     """
-    t = np.array([e[0] for e in events], float)
-    P = np.array([[e[1], e[2]] for e in events], float)
-    keep = np.concatenate([[True], np.diff(t) > 0])
-    t, P = t[keep], P[keep]
-    if len(t) < 10:
+    t, P = _clean_series(events)
+    if len(t) < FOLLOW_MIN_EVENTS:
         return {}
     dt = np.diff(t)
     step = np.linalg.norm(np.diff(P, axis=0), axis=1)
@@ -1251,6 +1360,114 @@ def _jitter_native(P: np.ndarray) -> float:
         return float(jitter(P))
     except Exception:  # pragma: no cover
         return float("nan")
+
+
+def _num(v, digits: int = 3):
+    """转成 JSON 可写的数：NaN/inf 一律 None（json.dumps 会把它们写成非法字面量）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return round(f, digits)
+
+
+def follow_signature(events: Sequence[tuple[float, float, float, str]], *,
+                     fps: float = 19.5, scale_s: float = FOLLOW_SCALE_S,
+                     speed_lo: float = FOLLOW_SPEED_LO,
+                     speed_hi: float = FOLLOW_SPEED_HI) -> dict:
+    """连续跟随的「签名」：一组能跨来源比、且不依赖目标标注的标量（D-051）。
+
+    为什么单独一套口径：本游戏全程不点击，`segment_strokes` 切不出 Stroke，
+    菲茨那套（时长 / 弧偏 / 过冲 / 按住）**根本没有输入**——不是数据坏，是工具
+    假设不成立。但「像不像人」仍然可测：真人跟随时有稳定的采样节律、像素级
+    步长量化、频繁的几十毫秒微停顿，这些在 250 Hz 原始流上直接可比。
+
+    **40 ms 尺度的两项必须做速度匹配**（相邻两拍速度都落在 [speed_lo, speed_hi]）：
+    机器人跟的目标通常比人跟的更快，不匹配就把「目标速度不同」误读成「轨迹不同」
+    —— 这个坑 D-050 踩过一次，全体样本比 dv/v 得出过相反结论。
+
+    口径固定在这里，改常数会让历史绝对值失效；要比就得用同一份代码重算。
+    """
+    base = analyze_trace(events, fps=fps)
+    if not base:
+        return {}
+    t, P = _clean_series(events)
+    if len(t) < FOLLOW_MIN_EVENTS:
+        return {}
+    dt = np.diff(t)
+    step = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    dur = float(t[-1] - t[0])
+    gap_ms = dt * 1000.0
+
+    micro = dt[(dt >= FOLLOW_MICRO_LO_S) & (dt <= FOLLOW_MICRO_HI_S)]
+    away = dt[dt > FOLLOW_MICRO_HI_S]
+    step_int = np.rint(step).astype(int)
+
+    scale = {
+        "step_s": scale_s,
+        "speed_range": [speed_lo, speed_hi],
+        "n": 0,
+        "dv_over_v_mean": None,
+        "dv_over_v_p50": None,
+        "turn_gt45_share": None,
+        "turn_p90_deg": None,
+    }
+    if dur > scale_s * 3:
+        grid = np.arange(t[0], t[-1], scale_s)
+        Q = np.column_stack([np.interp(grid, t, P[:, 0]),
+                             np.interp(grid, t, P[:, 1])])
+        v = np.diff(Q, axis=0) / scale_s
+        sp = np.linalg.norm(v, axis=1)
+        keep = ((sp[:-1] >= speed_lo) & (sp[:-1] <= speed_hi)
+                & (sp[1:] >= speed_lo) & (sp[1:] <= speed_hi))
+        a, b = v[:-1][keep], v[1:][keep]
+        sa, sb = sp[:-1][keep], sp[1:][keep]
+        if len(a):
+            dvv = np.linalg.norm(b - a, axis=1) / np.maximum(sa, 1e-6)
+            cos = np.clip(np.sum(a * b, axis=1) / np.maximum(sa * sb, 1e-6), -1.0, 1.0)
+            turn = np.degrees(np.arccos(cos))
+            scale.update({
+                "n": int(len(a)),
+                "dv_over_v_mean": _num(dvv.mean(), 3),
+                "dv_over_v_p50": _num(np.median(dvv), 3),
+                "turn_gt45_share": _num(np.mean(turn > 45.0), 3),
+                "turn_p90_deg": _num(np.percentile(turn, 90), 1),
+            })
+
+    return {
+        "duration_s": round(dur, 2),
+        "path_px": round(float(step.sum()), 1),
+        "events": int(len(t)),
+        "rate_hz": _num(len(t) / max(dur, 1e-9), 1),
+        "gap_ms": {
+            "p50": _num(np.percentile(gap_ms, 50), 1),
+            "p90": _num(np.percentile(gap_ms, 90), 1),
+            "p99": _num(np.percentile(gap_ms, 99), 1),
+        },
+        "step_px": {
+            "p50": _num(np.median(step), 2),
+            "p90": _num(np.percentile(step, 90), 2),
+            "max": _num(float(step.max()), 1),
+            "frac_eq_1": _num(np.mean(step_int == 1), 3),
+            "frac_eq_2": _num(np.mean(step_int == 2), 3),
+            "frac_eq_3": _num(np.mean(step_int == 3), 3),
+        },
+        "micro_pause": {
+            "n": int(len(micro)),
+            "per_s": _num(len(micro) / max(dur, 1e-9), 2),
+            "p50_ms": _num(np.median(micro) * 1000.0, 1) if len(micro) else 0.0,
+            "share": _num(float(micro.sum()) / max(dur, 1e-9), 3),
+        },
+        "away": {
+            "n": int(len(away)),
+            "per_s": _num(len(away) / max(dur, 1e-9), 2),
+        },
+        "scale_40ms": scale,
+        "jitter_px": base.get("jitter_px"),
+        "resampled": base.get("resampled") or {},
+    }
 
 
 def _cmd_trace(args) -> int:
@@ -1340,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
         strokes: list[Stroke] = []
         reasons: dict[str, int] = {}
         headers: list[dict] = []
+        files_events: list[list[tuple[float, float, float, str]]] = []
         total_events = 0
         total_duration = 0.0
         for path in args.inputs:
@@ -1349,10 +1567,16 @@ def main(argv: list[str] | None = None) -> int:
             for k, v in seg.reasons.items():
                 reasons[k] = reasons.get(k, 0) + v
             headers.append(header)
+            files_events.append(events)
             total_events += len(events)
             total_duration += float(header.get("duration_s") or 0.0)
             if not args.quiet:
                 print(f"读入 {path}: {len(events)} 个事件，采用 {len(seg.strokes)} 段")
+        if not strokes and len(files_events) > 1:
+            print(f"这 {len(files_events)} 份录制都没有点击，只能用连续跟随签名；"
+                  "签名不跨文件合并（拼接处会造出假的长停顿），请逐个跑 "
+                  "`human_profile.py build <单个文件>` 或改用 `trace`。", file=sys.stderr)
+            return 2
         profile = build_from_strokes(
             strokes, params,
             header={
@@ -1363,8 +1587,16 @@ def main(argv: list[str] | None = None) -> int:
                 "backend": headers[0].get("backend") if headers else None,
             },
             reasons=reasons, event_count=total_events,
+            events=files_events[0] if len(files_events) == 1 else None,
         )
-        out = Path(args.out)
+        if profile.get("mode") == "follow" and args.out == "human_profile.json":
+            # 别让一份没有瞄准参数的签名顶掉真正的瞄准画像。
+            out = Path("follow_signature.json")
+            if not args.quiet:
+                print("这份录制没有点击，产出的是连续跟随签名；"
+                      "为免覆盖瞄准画像，改写 follow_signature.json（可用 --out 指定）。")
+        else:
+            out = Path(args.out)
         out.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
         if not args.quiet:
             print()

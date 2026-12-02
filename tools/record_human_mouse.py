@@ -308,7 +308,9 @@ def main(argv: list[str] | None = None) -> int:
         seg = human_profile.segment_strokes(events)
         profile = human_profile.build_from_strokes(
             seg.strokes, header={"source_file": out.name, **header},
-            reasons=seg.reasons, event_count=len(events))
+            reasons=seg.reasons, event_count=len(events),
+            # 本游戏全程不点击，切不出段落是常态；传 events 让它自动改出连续跟随签名（D-051）
+            events=events)
         profile_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n画像已写入 {profile_path}")
         human_profile.print_report(profile)

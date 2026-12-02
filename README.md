@@ -34,6 +34,9 @@ python tools/record_human_mouse.py --countdown 3   # 录一局真人轨迹
 python tools/human_profile.py report outputs/human/human_profile.json
 ```
 
+录制结束会顺手算画像：有鼠标点击 → 瞄准画像（菲茨那套）；**本游戏不点击 → 自动出连续跟随签名**
+（事件率 / gap / 步长 / 微停顿 / 40 ms 尺度急转率，D-051）。后者不能喂给控鼠，只用于和机器人对照。
+
 离线分析不移动真实鼠标：
 
 ```bash
