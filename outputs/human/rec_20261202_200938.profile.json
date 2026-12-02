@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "mode": "follow",
+  "created_at": "2026-12-02T20:12:16+08:00",
+  "source": {
+    "source_file": "rec_20261202_200938.jsonl",
+    "files": [
+      "rec_20261202_200938.jsonl"
+    ],
+    "duration_s": 17.17,
+    "sample_hz": null,
+    "backend": "poll"
+  },
+  "params": {
+    "idle_gap_s": 0.15,
+    "min_distance_px": 8.0,
+    "max_duration_s": 3.0,
+    "min_duration_s": 0.03,
+    "overshoot_px": 8.0,
+    "min_bin_n": 12,
+    "submove_gap_s": 0.1,
+    "min_submove_px": 5.0
+  },
+  "counts": {
+    "events": 1170,
+    "clicks_used": 0,
+    "strokes_used": 0,
+    "submoves_used": 0,
+    "strokes_discarded": 0,
+    "reasons": {},
+    "fallback": "follow"
+  },
+  "signature": {
+    "duration_s": 15.86,
+    "path_px": 1570.8,
+    "events": 1170,
+    "rate_hz": 73.8,
+    "gap_ms": {
+      "p50": 7.8,
+      "p90": 20.1,
+      "p99": 85.5
+    },
+    "step_px": {
+      "p50": 1.0,
+      "p90": 2.0,
+      "max": 8.5,
+      "frac_eq_1": 0.866,
+      "frac_eq_2": 0.08,
+      "frac_eq_3": 0.015
+    },
+    "micro_pause": {
+      "n": 47,
+      "per_s": 2.96,
+      "p50_ms": 48.5,
+      "share": 0.255
+    },
+    "away": {
+      "n": 2,
+      "per_s": 0.13
+    },
+    "scale_40ms": {
+      "step_s": 0.04,
+      "speed_range": [
+        100.0,
+        250.0
+      ],
+      "n": 65,
+      "dv_over_v_mean": 0.304,
+      "dv_over_v_p50": 0.255,
+      "turn_gt45_share": 0.0,
+      "turn_p90_deg": 22.3
+    },
+    "jitter_px": 0.34,
+    "resampled": {
+      "fps": 19.5,
+      "step_p50": 2.8,
+      "speed_p50": 55.0,
+      "speed_p90": 155.0,
+      "rev_pct": 0.55,
+      "curv_p50": 141.0,
+      "curv_p90": 349.0,
+      "turn_p50": 8.7
+    }
+  },
+  "pooled": {},
+  "by_direction": {},
+  "by_group": {},
+  "generator": {},
+  "note": "连续跟随签名（本局没有点击，菲茨前提不成立）。只用于对照/A-B，不含可喂给 BezierMotion 的生成器参数。"
+}
