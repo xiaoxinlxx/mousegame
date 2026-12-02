@@ -14,7 +14,7 @@ rem D-038 实测：fp16 单独开是负优化（慢 2.9 ms），必须和 CUDA G
 rem 打开下面这行 = fp16+Graph（D-040：离线整帧 32.2 -> 23.6 ms）。
 rem 打完一局先看日志 runtime.execution.inference.mode 是否为 "fp16-graph"，
 rem 再比 stage_ms.yolo（口径最干净）；回退只要把这行注释掉。
-rem set "LIE_YOLO_GRAPH=1"
+set "LIE_YOLO_GRAPH=1"
 rem 旧的 LIE_YOLO_HALF=1 仍可用，但已被自动升级成同一个组合档（不再存在 fp16 eager 这一档）。
 
 rem ============================================================
