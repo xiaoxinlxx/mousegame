@@ -1999,3 +1999,63 @@ damped 的峰值确实偏早（0.37 vs 0.50），bezier 更接近（0.43）。�
 - 6 份签名随录制自动生成，已入库（`outputs/human/rec_20261202_20*.profile.json`）。
 - 本轮**未改任何代码**（除文档）；控鼠与追踪算法一行未动。
 - 探针脚本全部临时（`outputs/tmp/`，已删）。
+
+---
+
+## D-053：四份 YOLO 权重对比 —— 只有「ONNX 与 reconstructed.pt」是一对；另两份各是别的模型
+
+**触发**：用户给了 4 份文件问「是不是一样的」：
+`shapes_yolo11s_dual_bg_v3.onnx`、`shapes_yolo11s_dual_bg_v3_reconstructed.pt`、
+`maple/liedetect_yolo (1)/models/lie_yolo11s.pt`、`lie.pt`。
+
+### 一、结论
+
+| 文件 | 结构 | 参数 | 精度 / 体积 | 类名 | 出处 | 关系 |
+|---|---|---|---|---|---|---|
+| `shapes_yolo11s_dual_bg_v3.onnx` | opset 18，输入 `[b,3,h,w]` 动态，输出 `[1,5,8064]` | 9.41 M（初始张量） | fp32 / 38.2 MB | `camo_target` | ultralytics 8.4.177，2026-11-07，`data=/content/dataset/data.yaml`，imgsz 512×768 | 基准 |
+| `..._reconstructed.pt` | DetectModel，BN 已折叠进 conv（conv 带 bias、bn 恒等） | 9.4732 M | fp32 / 38.2 MB | `camo_target` | 无 epoch / 无 ema / 无 train_args | **与上面是同一个模型** |
+| `lie_yolo11s.pt` | DetectModel，yolo11s（首层 32 ch），reg_max 16 | 9.4582 M | fp16 / 19.2 MB | `objects` | 8.4.23，2026-09-03，`lie-all-combined.yaml`，60 ep，imgsz 768 | 同架构、**不同权重** |
+| `lie.pt` | DetectModel，yolo11n 级（首层 16 ch），**reg_max = 1（无 DFL）** | 2.5536 M | fp16 / 5.5 MB | `geometry` | 8.4.182，2026-11-05，MuSGD，`D:/训练集采集工具/.../lie_v1` | **另一个更小的模型** |
+
+### 二、判定依据
+
+**1）ONNX ≡ reconstructed.pt（同一模型，仅精度舍入）**
+同一随机输入 `1×3×512×768`：输出 `max|d| = 7.0e-4`、`mean|d| = 2.2e-5`，而输出 absmax 是 770.7
+→ 相对 9e-7，属 float32 累加顺序差。真实帧上两者检出 **15/15 框完全一致**（conf 到小数点后 3 位相同）。
+
+**2）`lie_yolo11s.pt` 与它们不是同一份权重**
+- 499 个同名张量里逐位相同的只有 **1 个**；把它的 BN 折进 conv 后再比，仍无一对齐（中位相对差 0.22）。
+- 但两者是**同任务、同架构**：同帧检出数 15 vs 15、IoU>0.9 有 12 个、均值 0.94；
+  在 `cycle_00065.avi` 的 5 帧上稳定 14/15 匹配、IoU 均值 0.83–0.90。
+- 也就是说：**行为极接近但确实不同**（conf 差 0.01 量级、个别帧少 1 个框）。反推为同源数据的两次训练，
+  不是同一次训练的两种导出。**不能当同一模型的两种格式互换使用。**
+- 顺带确认：它与项目现役权重 `models/lie_yolo11s.pt` **MD5 完全相同**（`6a1a935b…`）。
+
+**3）`lie.pt` 是另一个模型**
+- 宽度就不同（首层 16 ch vs 32 ch），`reg_max=1` 意味检测头直接回归 4 个坐标、没有 DFL 的 16 个 bin，
+  参数 2.55 M 对 9.46 M。同名张量能形状对上的只有 77 个（因为通道数全变）。
+- 行为差异明显：同帧检出 28–31 个（对方的 2 倍）、框近正方（117×117、118×127），
+  与 A 的匹配只有 0–4/15、IoU 0.40–0.62。
+
+### 三、对项目的含义
+
+- 项目 `tracker/yolo_tracker.py` 的 `DEFAULT_WEIGHTS` 指向 `models/lie_yolo11s.pt`，即上表第三行那份
+  （fp16、`objects` 类）。**桌面那份 ONNX 不是现役权重的导出**，换过去等于换模型，不是换格式。
+- `reconstructed.pt` 可当 ONNX 的等价替代（可被 ultralytics 当普通 pt 加载推理），但它是 BN 折叠后的
+  推理产物：没有 `ema`/`optimizer`/`train_args`，外层 `DetectionModel.nc` 为 `None`（`Detect.nc` 仍是 1），
+  不适合当继续训练的起点。
+- ONNX 是 `dynamic=True`（h/w 动态），实际导出尺寸 512×768；换分辨率不会报错，但精度按导出尺寸最优。
+
+### 四、副作用记录（已复原）
+
+首次用 ultralytics 对 onnx 做 `predict` 时，ultralytics 自动装上了 `onnxruntime-gpu 1.32.0`。
+已卸载并确认原 `onnxruntime-directml 1.24.4` 完好（providers 仍为 DML + CPU，`pip check` 无冲突，
+onnx 推理自检通过），pip 在仓库根目录留下的 `pip-*` 临时目录已清理。**项目环境版本回到本轮之前。**
+
+### 五、验证方式（可复现）
+
+`torch.load(..., weights_only=False)` 取 `ck['model'].float().state_dict()` 做逐张量比对；
+ONNX 侧用 `onnxruntime.InferenceSession(providers=['CPUExecutionProvider'])` 与 pt 原始 forward
+（`model(x)[0]`，形状 `1×5×8064`）对比；功能层用 `ultralytics.YOLO(...).predict(imgsz=768, conf=0.25)`
+在 `outputs/diag/audit_20261201_232506_0.png` 与 `cycle_00065.avi` 第 0/200/400/600/800 帧上做 IoU 匹配。
+本轮**未改任何代码**，只新增本文档段。
