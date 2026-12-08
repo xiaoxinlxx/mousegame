@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-07（D-054）
+最后更新：2026-12-08（D-055）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +19,18 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-07，D-054）：两局实机 A/B（手选重建模型 vs 默认权重）—— 差距在帧率与回合，不在模型。**
+- **本轮（2026-12-08，D-055）：双机硬件模式落地 —— 共享内存取图 + 24910 NDJSON 接管，全程不碰本地 Win32 鼠标。**
+  - 三个新文件：`tracker/shared_frame_source.py`（`LocalKVM_Frame_v1`，布局自适应 + seq 防撕裂）、
+    `tools/override_client.py`（op 协议、心跳续租、断线补 start、end 幂等 + 先补 up）、
+    `tools/remote_override.py`（模板/帧差定位 + 阻尼闭环 + 截断高斯点击）。
+  - 接入只有两处半：`SettingsManager` 加 15 个 `remote_*` 键（默认关）；`MouseFollower` 双机模式早退；
+    `web_gui_server` 换 `open_frame_source()` 并把目标交给 `RemoteOverrideController`。
+  - **接手第一件事**：确认 maple 端实际布局与 `ttl_ms` 语义（当前按「收到 heartbeat 就把 TTL 重置」实现）；
+    把光标模板 PNG 路径填进 `remote_cursor_template`；然后跑一局看 `/api/status.remote` 的
+    `frame_source.tear_guard`、`controller.locate_ok/fail`、`client.move_rel`。
+  - **本地模式零改动**（开关默认 false，取图工厂关闭时逐字等价原路径）。
+  - 测试：新模块 16 + 32 全绿（含端到端真 TCP）；全量 364，39 项 ERROR 是沙箱 rmtree 权限，非代码。
+- **上轮（2026-12-07，D-054）：两局实机 A/B（手选重建模型 vs 默认权重）—— 差距在帧率与回合，不在模型。**
   - A＝`shapes_yolo11s_dual_bg_v3_reconstructed.pt`（900×580，17.5 fps），B＝`models/lie_yolo11s.pt`（1936×1048，20.8 fps）。
   - 精度：B 更好（误差 p90 11.4 vs 20.0、>20 px 2% vs 11%、滞后 48 vs 57 ms），**但同款 graph 路径下模型自身只差 0.67 ms**，
     同视频 360 帧对比两者检测质量相当、A 置信度更高 → **不能把差距归给权重**。A 的尾部误差来自「帧率低 → 停顿量化变粗 + 停顿期间累积」。

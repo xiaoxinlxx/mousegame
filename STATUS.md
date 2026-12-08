@@ -1,9 +1,18 @@
 # STATUS.md — 项目状态
 
-最后更新：2026-12-07
+最后更新：2026-12-08
 
 ## 已完成
-### 本次：两局实机 A/B（换 YOLO 权重）—— 差距在帧率与回合，不在模型（D-054）
+### 本次：双机硬件模式 —— 共享内存取图 + 24910 NDJSON 接管（D-055）
+- 新增 `tracker/shared_frame_source.py`：读 Windows 命名共享内存 `LocalKVM_Frame_v1`（maple 写入的 1366×768 还原帧）。布局自适应（magic 头 / 裸帧）、**读前读后 seq 一致**才认（`bit1` 时再要求偶数）防撕裂、双缓冲按 slot 取、`stride` 填充与 4 通道取前 3；接口与 `ThreadedWindowCapture` 对齐（`read`/`wait_new_frame`/`close`/`capture_mode`）。
+- 新增 `tools/override_client.py`：`127.0.0.1:24910` NDJSON，`TCP_NODELAY=1`，严格 `op` 协议（`start`/`heartbeat`/`move_rel`/`mouse_button`/`click`/`end`）。心跳 500 ms 续租 2000 ms TTL；断线重连后**先补 start 再发本条**；`end` 幂等、按住时先补 `up`；`atexit` 兜底。
+- 新增 `tools/remote_override.py`：`locate_cursor`（局部 ROI → 全局模板 0.85 → 多候选/未命中发 `move_rel(24,18)` 走帧差）、`move_to`（`step=min(err×0.72, 80px)`、法线正态抖动、≤3 px 到位、每步等新帧复测）、`click_at`（±3~5 px 截断高斯 + 60~120 ms 随机驻留）。独立工作线程，`submit_target` 非阻塞。
+- 接入：`SettingsManager` 加 15 个 `remote_*` 键（默认全关）；`MouseFollower` 在双机模式下 `update_position`/`_write_cursor` **直接早退，一个 Win32 鼠标 API 都不调**；`web_gui_server.set_target` 改用 `open_frame_source()`，ACTIVE 时把目标交给远程控制器，`/api/status.remote` 暴露状态，网页端加开关 + 地址/端口/模板/阻尼。
+- 验证：新增 `tests/test_shared_frame_source.py`（16）与 `tests/test_remote_override.py`（32，含端到端「共享内存缓冲 → 视觉闭环 → 真实 TCP → 远端光标移动 → 点击」），两模块全绿。全量 `discover -s tests` → **Ran 364**，39 项 ERROR **全部**是沙箱禁止删除临时目录（`PermissionError [WinError 5]`，发生在 `TemporaryDirectory` 的 tearDown，测试体本身通过），与改动无关。
+- **未闭合**：没有 maple 端可测 —— `LocalKVM_Frame_v1` 真实布局、`override_server.py` 的 `ttl_ms` 语义（续租 vs 绝对截止）、`game_type`/`phase` 合法值**待确认**；光标模板需用户提供 PNG（留空只能靠帧差）；指针加速下收敛步数待实机。
+- 本地模式未改动：`remote_override_enabled` 默认 `false`；关闭时 `open_frame_source` 逐字等价于原 `ThreadedWindowCapture(hwnd, client_only=True, target_fps)`。
+
+### 上轮：两局实机 A/B（换 YOLO 权重）—— 差距在帧率与回合，不在模型（D-054）
 - **对照**：A＝手选 `shapes_yolo11s_dual_bg_v3_reconstructed.pt`（900×580 窗口，17.5 fps），B＝默认 `lie_yolo11s.pt`（1936×1048，20.8 fps）；同代码、同运动参数（bezier 1.8、pause 0.4/60、target_smooth 20 ms、relative）。
 - **准确度**：干净窗口 B 更好 —— 误差 p50 5.7 vs 6.1 px、p90 **11.4 vs 20.0**、>20 px **2% vs 11%**、滞后同为 1 帧（48 vs 57 ms）。
 - **但归因不支持换模型**：同款 CUDA Graph 路径下模型自身只差 **0.67 ms**（10.76 vs 10.09）；同一段视频 360 帧近邻关联对比，两者步长/二阶差相同、**A 置信度更高**（0.908 vs 0.854）。A 的误差尾部主要来自「帧率低 → 停顿量化变粗（142 vs 96 ms）+ 停顿期间误差累积」，外加当时环境负载（待确认）。

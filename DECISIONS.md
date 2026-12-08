@@ -2149,3 +2149,104 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
 
 - 本轮**未改任何代码**；只新增本文档、`STATUS.md` 与 `HANDOFF.md` 顶部。
 - 探针脚本全部临时（`outputs/tmp/`，已删）；分析的中间统计见本文表格。
+
+
+---
+
+## D-055：双机硬件模式 —— 共享内存取图 + 24910 NDJSON 接管（全程不碰本地 Win32 鼠标）
+
+**需求**（用户原文要点）：让本仓库通过共享内存 `LocalKVM_Frame_v1` 取 maple 写入的
+1366×768 还原帧，并通过回环 TCP NDJSON（`127.0.0.1:24910`，`TCP_NODELAY=1`）控制**相对**
+鼠标；全程不得调用本地 Win32 鼠标合成 API，也不得抓本地游戏窗口。
+
+### 一、模块划分（三个新文件，本地模式零改动）
+
+| 文件 | 职责 |
+|---|---|
+| `tracker/shared_frame_source.py` | 读命名共享内存；布局自适应 + 序列号防撕裂；接口与 `ThreadedWindowCapture` 对齐 |
+| `tools/override_client.py` | NDJSON 接管客户端：`start/heartbeat/move_rel/mouse_button/click/end` |
+| `tools/remote_override.py` | 视觉闭环控制器：`locate_cursor` / `move_to` / `click_at` + 独立工作线程 |
+
+接入点只有两处：`SettingsManager` 加 15 个配置键；`MouseFollower` 在双机模式下**直接返回**。
+`web_gui_server.set_target` 改用 `open_frame_source()` 工厂，主循环 ACTIVE 时把目标交给
+`RemoteOverrideController`，不再走 `update_position`。
+
+### 二、共享内存协议（v1，64 字节头）
+
+对端布局我们控制不了，所以解析器同时支持两种形态：
+
+1. **带头**：`magic('LKVM') + version + header_size + w/h/channels + stride + seq + slot +
+   slot_size + flags + data_offset + ts`。`flags.bit0` = 双缓冲，`flags.bit1` = 写入期间 seq 为奇数。
+2. **裸帧**：magic 不命中时按配置的 `w/h/channels` 解释整个映射，`tear_guard` 标成 `none`
+   （如实告知上层「没有硬性防撕裂保证」，而不是假装有）。
+
+防撕裂判据：**读前 seq == 读后 seq**（`bit1` 时再要求 seq 为偶数）。连续 `max_retries` 次
+不满足就放弃该帧并计数 `tear_drops`——绝不用疑似撕裂的图去驱动鼠标。
+`slot` 越界按模取，`stride > w*channels` 时按行偏移切片（4 通道取前 3）。
+
+### 三、接管协议与「不粘键/不死锁」
+
+- `start` 带 `ttl_ms`（默认 2000）、`release_all=true`、可选 `game_type` / `phase`；
+  心跳 500 ms 续租，对端 TTL 到期会自动归还控制权（进程被强杀时靠这条兜底）。
+- `move_rel` 的 dx/dy 规整为整数；(0,0) 不发，避免空转。
+- `end` **幂等**；若仍按住则先补一条 `mouse_button(down=false)` 再发 `end`。
+- 断线重连后若仍在接管期，**先补发 `start` 再发本条**——否则对端看门狗已失效，后续位移会被拒。
+- `atexit` + 上下文管理器双兜底；心跳线程是 daemon，发送失败不会阻塞调用方超过 socket 超时。
+
+### 四、视觉闭环（远端光标只能靠「看」）
+
+`locate_cursor` 三级：局部 ROI 模板匹配（hint 附近 ±96 px）→ 全局模板匹配（阈值 0.85）→
+微动帧差。多候选判据是「次峰 ≥ 0.92×首峰且相距 >8 px」，命中就走微动。
+
+**这里有个必须处理的陷阱**：光标从 A 移到 B 后，帧差会出现**两团**（A 处「消失」、B 处「出现」），
+取两团总质心会落在中间（约位移的一半）。所以：
+
+- 已知 hint 时，取「离 `hint + 位移` **最近**」的那团（不是第一个落进范围的——旧位置也常落在范围内，
+  这条是实测踩出来的）；
+- 首帧无 hint 时，取「沿位移方向投影最大」的那团（新位置一定在旧位置的位移方向上）。
+
+`move_to` 每步 `step = min(err × damping(0.72), 80 px)`，发完 `move_rel` 等一帧新画面重新测，
+所以远端指针加速、丢步、限幅都能被吸收（mock 1.5× 增益下仍收敛到 ≤3 px）。法线方向叠正态抖动
+（24 px 以下归零、160 px 满幅），避免机械直线。误差 ≤3 px 判到位。
+
+`click_at`：目标叠 ±(3~5) px 截断高斯偏移 → 到位 → `down` → 随机驻留 60~120 ms → `up`。
+
+### 五、踩到的坑（都已在代码里注释）
+
+1. **帧差两团**：见上。最初取总质心，定位偏 22 px（≈位移一半）。
+2. **hint 分支取「第一个满足」**：旧位置距预期 30 px 也满足 64 px 上限，于是选错。改取最近。
+3. **重连补 start 漏路径**：`_send` 开头「socket 为 None 就重连」那条路原来不补 start，
+   只有 except 分支补。两条路都要补。
+4. **帧没刷新就重算**：`wait_new_frame` 超时会返回旧帧，用它算会重复发同一步 → 过冲。
+   现在若 `frame_id` 未变则再等一拍。
+5. **模板读图**：`cv2.imread` 读不了中文路径，走 `np.fromfile + cv2.imdecode`（项目既有约定）。
+6. **共享内存打不开时**：双机模式且 `hwnd<=0` 返回 `None` 而不是硬退本地抓屏——游戏根本不在本机，
+   退过去只会抓到一个不相干的窗口。
+
+### 六、验证
+
+- 新增 `tests/test_shared_frame_source.py`（16 项）：头部字段/单双缓冲/stride 填充/4 通道/
+  裸帧/seq 前后变化判撕裂/重试成功/奇数 seq 策略/槽切换与越界取模/映射过小报错。
+- 新增 `tests/test_remote_override.py`（32 项）：Mock 24910 服务端逐行校验 op 与字段、
+  `TCP_NODELAY`、心跳续租、断线补 start、`end` 幂等、按住时先补 up；
+  定位（模板/ROI/多候选转帧差/帧差取新位置/排除远处动画）；
+  闭环（收敛、单步上限、先快后慢、1.5× 指针加速仍收敛、定位失败不死循环）；
+  点击（偏移 ±5 内、驻留 60~120 ms、down/up 成对）；
+  **端到端**：共享内存缓冲（带头双缓冲，真走 seq 校验）→ 视觉闭环 → 真实 TCP → 远端光标移动 → 点击。
+- 全量 `python -m unittest discover -s tests`：**Ran 364**，其中 **39 项 ERROR 全部是沙箱禁止删除
+  临时目录**（`PermissionError: [WinError 5]` 发生在 `TemporaryDirectory` 的 tearDown，测试体本身通过），
+  与本轮改动无关；两个新模块单独跑 16 + 32 **全绿**。
+- 本地模式：`remote_override_enabled` 默认 `false`，`open_frame_source` 在关闭时逐字等价于原来的
+  `ThreadedWindowCapture(hwnd=..., client_only=True, target_fps=...)`；`MouseFollower` 的两个新早退分支
+  都要求开关为真。D-049 相对模式测试（15 项）测试体全部通过。
+
+### 七、未闭合（待实机）
+
+- **没有 maple 端可测**：`LocalKVM_Frame_v1` 的真实布局、`override_server.py` 的 `ttl_ms` 语义
+  （是「续租后有效期」还是「绝对截止」）、`game_type`/`phase` 的合法取值，全部**待确认**。
+  当前实现按「收到 heartbeat 就把 TTL 重置为 ttl_ms」理解。
+- **光标模板需要用户提供**：留空时只能靠微动帧差，每步多一次往返且更容易被动画干扰。
+- **指针加速**：闭环能吸收，但收敛步数会变多；实机应确认「提高指针精确度」是否关闭，
+  必要时把 `remote_damping` 降到 0.6 附近。
+- **本机不做任何鼠标动作**这一点，只有代码路径保证（`_write_cursor`/`update_position` 早退），
+  实机建议用 `SetWindowsHookEx` 或日志再确认一次。

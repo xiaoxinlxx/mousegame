@@ -201,6 +201,27 @@ class SettingsManager:
         # 不碰 SetCursorPos / ABSOLUTE。默认 False（沿用绝对坐标），因为相对模式
         # 的落点精度依赖系统「指针精确度」设置，且多屏/DPI 下需要先实机标定。
         "mouse_relative_mode": False,
+        # ---- 双机模式（D-055）----
+        # 画面从 Windows 共享内存 LocalKVM_Frame_v1 取（maple 端写入的 1366×768 还原帧），
+        # 鼠标不再走本地 Win32，而是通过回环 TCP NDJSON 接管通道（override_server）发
+        # start/heartbeat/move_rel/mouse_button/end。默认关闭，本地模式行为完全不变。
+        "remote_override_enabled": False,
+        "remote_override_host": "127.0.0.1",
+        "remote_override_port": 24910,
+        # 看门狗租期与续租间隔：对端 TTL 到期会自动归还控制权，所以心跳必须显著快于 TTL。
+        "remote_override_ttl_ms": 2000,
+        "remote_override_heartbeat_ms": 500,
+        "remote_shm_name": "LocalKVM_Frame_v1",
+        "remote_frame_width": 1366,
+        "remote_frame_height": 768,
+        "remote_frame_channels": 3,
+        # 游戏指针模板（PNG）。空 = 只用「微动帧差」定位，精度差一些但能跑。
+        "remote_cursor_template": "",
+        "remote_locate_conf": 0.85,
+        "remote_damping": 0.72,
+        "remote_max_step_px": 80.0,
+        "remote_settle_px": 3.0,
+        "remote_click_enabled": True,
         # 停—动节奏（D-035）：真人连续追踪会「走 ~0.4 s 停 ~80 ms」（λ≈1.5/s、16% 静止）。
         # 默认取保守档 0.4 次/秒 × 60 ms（离线 ≈7–9% 静止，误差 p50 +0.3 px）；
         # 要完全贴人类签名把 rate 拉到 1.5、ms 拉到 80（离线误差 p50 +2.2 px、p90 +7.6 px）。
@@ -875,12 +896,22 @@ class MouseFollower:
         except Exception:
             return False
 
+    def _remote_mode_enabled(self) -> bool:
+        """双机模式开关（D-055）。True 时本地一个 Win32 鼠标 API 都不许调。"""
+        try:
+            return bool(self.settings_manager.get("remote_override_enabled", False))
+        except Exception:
+            return False
+
     def _write_cursor(self, x: int, y: int) -> bool:
         """在物理虚拟桌面坐标中写入一次指针位置。
 
         返回「是否真的发出了写入」。绝对模式恒为 True（与原实现一致）；
         相对模式在 dx == dy == 0 时不发事件，返回 False。
         """
+        if self._remote_mode_enabled():
+            # 双机模式：远端光标不在本机坐标系里，SetCursorPos/mouse_event 一律不调。
+            return False
         if self._relative_mode_enabled():
             return self._write_cursor_relative(x, y)
         u32.SetCursorPos(x, y)
@@ -1079,6 +1110,11 @@ class MouseFollower:
     ) -> bool:
         """将识别中心映射到屏幕坐标；拟人模式仅提交目标，由后台线程执行。"""
         if not self.settings_manager.get("mouse_control_enabled", False):
+            return False
+
+        if self._remote_mode_enabled():
+            # 双机模式：目标交给 RemoteOverrideController 走接管通道（视觉闭环 + 相对位移），
+            # 这里直接返回，避免任何本地坐标换算与 Win32 调用。
             return False
 
         if self.check_interrupt():

@@ -42,6 +42,8 @@
   - 效果（离线，真实素材 `cycle_00065`）：p50 2.34→0.62 px、p90 4.70→1.39 px、方向跳变 p90 90°→0°、带噪声静止目标微抖次数 −90%；持续移动场景指标不变。
   - 五项被证伪的抖动假设（paced 速率平滑、前馈用滤波速度、终点平滑、前馈距离门限、提高重规划门限）均已撤销并记录在 D-019；新增 `tests/test_bezier_settle.py`（6 项）。
 
+- 双机硬件模式（D-055）：新增 `tracker/shared_frame_source.py`（`LocalKVM_Frame_v1` 共享内存取图，带头/裸帧布局自适应、seq 前后校验防撕裂、双缓冲槽切换）、`tools/override_client.py`（`127.0.0.1:24910` NDJSON，`start`/`heartbeat`/`move_rel`/`mouse_button`/`click`/`end`，心跳续租、断线补 start、end 幂等且先补 up）、`tools/remote_override.py`（模板 0.85 + 微动帧差定位、阻尼闭环 `move_to`、截断高斯偏移 + 60~120 ms 驻留的 `click_at`）。`SettingsManager` 加 15 个 `remote_*` 键（默认关）；`MouseFollower` 在双机模式下不调用任何本地 Win32 鼠标 API；`web_gui_server` 用 `open_frame_source()` 取图并在 ACTIVE 时交给远程控制器。新增 16 + 32 项测试（含端到端真 TCP）。**本地模式行为与既有配置默认值均未改变。**
+
 ## 验收标准
 ### 已明确
 - 五个档案位于项目最外层，内容分工符合用户要求。
@@ -123,6 +125,8 @@
 - 误差分段增益（D-016）：>32 px 全速、8–32 px 线性、<8 px 0.55；离线对照显示无收益且略差，**默认关闭**，保留 `mouse_error_tier_enabled` 便于实机复测。
 - 推理路径（D-040）：默认 `YoloShapeDetector.detect` 走 ultralytics `predict`（fp32）。`LIE_YOLO_GRAPH=1` 时切到组合路径——自己 letterbox + `to_tensor`，`forward` 用 CUDA Graph replay（只包 forward，NMS 在图外），再 `non_max_suppression` + `scale_boxes`；开关只有 fp32 / fp16+Graph 两态，`LIE_YOLO_HALF=1` 会自动升级成组合。图按 `(H,W,dtype)` 绑定（rect=True 下 512×768 / 544×768），换 arena 自动重捕；构图/replay 异常时本帧 eager 出框、下一帧重建 fp32 回 `predict`。整帧 32.2 → 23.6 ms（离线）。
 - 识别耗时构成（D-024/D-025）：单帧跟踪在 751×501 石盘 ROI 上（空闲 GPU、含真 YOLO、14 个候选）为 22.0 ms —— `guard` 1.2、`pre` 2.2、`yolo` 12.9、`reg` 6.6（全分辨率相位配准：dft+idft+mul/divSpectrums+`GaussianBlur`(σ3)）、`assoc` 0.5。**实机同条件为 50.3 ms**：yolo 22.9、reg 13.8、assoc 8.7、pre 2.8、guard 2.1 —— 差值 28 ms 全部是争用与调度，即单帧 56% 不是算法在算。`assoc` 实机那 8.7 ms 是**等待**（p50 5.7 对空载 0.49，19% 的帧 >15 ms 且每 5 帧一次）：`reg` 末尾释放 GIL 的 cv2 调用之后，线程重拿 GIL 的时间被记进了 assoc，因此 `stage_ms` 同时记录 `cpu`（本线程 CPU，取 `QueryThreadCycleTime` 的 TSC 周期；`time.thread_time` 在本机粒度 15.6 ms 不可用）、`wait = total - cpu`、`assoc_cpu`。已排除的三个怀疑：Python 循环 GC、预览 JPEG 编码（4.07 ms/帧）、采集锁 20 fps（`target_fps=60`）。模型层：imgsz 768 是训练分辨率，降到 640 会丢 3/11 个候选。~~FP16 省 12%（`LIE_YOLO_HALF=1`，默认关）~~ → **D-038 实测订正：fp16 单独开是负优化（慢 2.9 ms），只有 `LIE_YOLO_GRAPH=1` 的「fp16+Graph」组合才省**（D-040）。
+
+- 双机模式（D-055）：帧源 `LocalKVM_Frame_v1` 头部 64 字节（magic `LKVM` / version / header_size / width / height / channels / stride / seq / slot / slot_size / flags / data_offset / timestamp），`flags.bit0` = 双缓冲、`bit1` = 写入期 seq 为奇数；**防撕裂判据是「读前读后 seq 相同」**，连续失败达上限就丢帧并计 `tear_drops`。裸帧布局没有任何校验能力，`tear_guard` 如实报 `none`。接管通道是 TCP NDJSON（`TCP_NODELAY=1`），`ttl_ms` 默认 2000、心跳 500 ms；`end` 幂等、按住时先补 `up`、`atexit` 兜底。视觉侧远端光标只能靠看：局部 ROI 模板匹配 → 全局模板（0.85）→ `move_rel(24,18)` 微动帧差；**帧差会出现「旧位置消失 + 新位置出现」两团，必须沿位移方向取新团**（取总质心会偏半个位移）。
 
 ## 后续路线（执行细节见 HANDOFF.md）
 1. **阶段 0—安全场景实机测试**：用户已确认 `滑鼠001 (1).html` 第一档为安全测试场景；以 1.0 倍速度分别测试 damped / bezier / abcurves，并优先验证 F7、总开关、结束取消和用户接管。

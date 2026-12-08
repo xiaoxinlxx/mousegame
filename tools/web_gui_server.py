@@ -27,9 +27,12 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tracker.window_capture import ThreadedWindowCapture, WindowInfo, list_windows
+from tracker.shared_frame_source import open_frame_source
 from tracker.state_machine import LieDetectorStateMachine, DetectorState, StateMachineResult
 from tools.preview_hud import draw_hud, draw_minimized_placeholder
 from tools.input_controller import SettingsManager, MouseFollower, simulate_hotkey, ensure_default_desktop
+from tools.override_client import OverrideClient
+from tools.remote_override import RemoteOverrideController
 from tools.motion_telemetry import SessionJSONLWriter, SCHEMA_VERSION as MOTION_SCHEMA_VERSION, summarize
 from tools.runtime_identity import runtime_identity
 from tools.yolo_preview import candidate_snapshot, draw_yolo_candidates
@@ -364,6 +367,13 @@ class GlobalWebEngine:
             motion_log_enabled=bool(self.settings_manager.get('motion_session_log_enabled', True)),
         )
         self.mouse_follower = MouseFollower(self.settings_manager)
+        # ---- 双机模式（D-055）：共享内存取图 + 24910 接管通道 ----
+        # 惰性创建：只有真正进入 ACTIVE 才连 override_server，避免待机时白连。
+        self.remote_client = None
+        self.remote_controller = None
+        self.remote_error = None
+        self._remote_session_active = False
+        self._remote_last_click_pos = None
         self.running = True
         self.target_fps = float(target_fps)
         self.frame_interval = 1.0 / self.target_fps if self.target_fps > 0 else 0.0
@@ -595,11 +605,95 @@ class GlobalWebEngine:
             except Exception:
                 pass
 
+    # ---------------- 双机模式（D-055）：共享内存取图 + 24910 接管 ----------------
+    def _remote_cursor_template(self):
+        """读光标模板 PNG。cv2.imread 读不了中文路径，所以走 fromfile + imdecode。"""
+        path = str(self.settings_manager.get("remote_cursor_template", "") or "").strip()
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            data = np.fromfile(path, dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            return img if img is not None and img.size else None
+        except Exception:
+            return None
+
+    def _ensure_remote_controller(self):
+        """惰性建立接管通道与控制器；失败只记错误，不打断主循环。"""
+        if self.remote_controller is not None and self.remote_client is not None:
+            return self.remote_controller
+        if self.capturer is None:
+            return None
+        host = str(self.settings_manager.get("remote_override_host", "127.0.0.1"))
+        port = int(self.settings_manager.get("remote_override_port", 24910))
+        client = OverrideClient(
+            host=host,
+            port=port,
+            ttl_ms=int(self.settings_manager.get("remote_override_ttl_ms", 2000)),
+            heartbeat_ms=int(self.settings_manager.get("remote_override_heartbeat_ms", 500)),
+        )
+        try:
+            client.connect()
+        except Exception as exc:
+            self.remote_error = f"连接接管通道 {host}:{port} 失败：{exc}"
+            print(f"[remote] {self.remote_error}", flush=True)
+            return None
+        self.remote_client = client
+        self.remote_controller = RemoteOverrideController(
+            client,
+            self.capturer,
+            template=self._remote_cursor_template(),
+            locate_conf=float(self.settings_manager.get("remote_locate_conf", 0.85)),
+            damping=float(self.settings_manager.get("remote_damping", 0.72)),
+            max_step_px=float(self.settings_manager.get("remote_max_step_px", 80.0)),
+            settle_px=float(self.settings_manager.get("remote_settle_px", 3.0)),
+        )
+        self.remote_error = None
+        print(f"[remote] 接管通道已连接 {host}:{port}", flush=True)
+        return self.remote_controller
+
+    def _stop_remote_session(self, reason: str = "idle") -> None:
+        """结束接管并归还控制权（幂等）。"""
+        self._remote_session_active = False
+        controller, client = self.remote_controller, self.remote_client
+        self.remote_controller = None
+        self.remote_client = None
+        self._remote_last_click_pos = None
+        if controller is not None:
+            try:
+                controller.end(reason=reason)
+            except Exception:
+                pass
+        if client is not None:
+            try:
+                client.close(reason=reason)
+            except Exception:
+                pass
+
+    def _drive_remote_target(self, track_result, entering: bool) -> None:
+        """把识别目标交给远程控制器：进入 ACTIVE 时 start，之后持续跟随。"""
+        controller = self._ensure_remote_controller()
+        if controller is None:
+            return
+        if entering or not self._remote_session_active:
+            controller.start(game_type=self.target_title or "liedetect", phase="ACTIVE")
+            self._remote_session_active = True
+        x, y = float(track_result.x), float(track_result.y)
+        # 点击不是每帧都做：首次到位点一次，目标挪开超过 60 px 再点。
+        want_click = bool(self.settings_manager.get("remote_click_enabled", True))
+        if want_click and self._remote_last_click_pos is not None:
+            lx, ly = self._remote_last_click_pos
+            want_click = (x - lx) ** 2 + (y - ly) ** 2 > 60.0 ** 2
+        controller.submit_target(x, y, click=want_click)
+        if want_click:
+            self._remote_last_click_pos = (x, y)
+
     def set_target(self, hwnd: int, title: str):
         with self.lock:
             if self.capturer:
                 self.capturer.close()
                 self.capturer = None
+            self._stop_remote_session("target_changed")
             self.target_hwnd = hwnd
             self.target_title = title
             self.state_machine = self._make_state_machine()
@@ -607,9 +701,16 @@ class GlobalWebEngine:
             self._last_render_state = None
             self.processing_fps = self.preview_fps = 0.0
             self.is_capturing = False
-            if hwnd:
-                self.capturer = ThreadedWindowCapture(hwnd=hwnd, client_only=True, target_fps=self.target_fps)
-                self.is_capturing = True
+            remote = bool(self.settings_manager.get("remote_override_enabled", False))
+            if hwnd or remote:
+                # 双机模式：共享内存取图；本地模式：原窗口抓屏（行为不变）。
+                capturer = open_frame_source(self.settings_manager, hwnd=hwnd or 0, target_fps=self.target_fps)
+                if capturer is not None:
+                    self.capturer = capturer
+                    self.is_capturing = True
+                elif remote:
+                    self.remote_error = "共享内存 LocalKVM_Frame_v1 打不开，双机模式无画面来源"
+                    print(f"[remote] {self.remote_error}", flush=True)
 
     def _generate_blank_frame(self, text="正在等待小游戏窗口画面..."):
         if self._cached_blank_jpeg is not None and self._cached_blank_text == text:
@@ -781,6 +882,7 @@ class GlobalWebEngine:
                         in_active_session = False
                         self.logger.end_session()
                         self.mouse_follower.on_game_ended()
+                        self._stop_remote_session("exception")
                     continue
 
                 self.mouse_follower.telemetry.mark_infer_done()
@@ -816,14 +918,19 @@ class GlobalWebEngine:
                 # 小游戏进行中：实时更新物理鼠标跟随
                 if (sm_res.state == DetectorState.ACTIVE and sm_res.track_result and sm_res.track_result.initialized
                         and (self.runtime['algorithm_version'] not in ('recovery-v3','recovery-v4') or sm_res.track_result.confidence >= 0.45)):
-                    target_hwnd = getattr(cap, "effective_hwnd", cap.hwnd)
-                    self.mouse_follower.update_position(
-                        target_hwnd,
-                        sm_res.track_result.x,
-                        sm_res.track_result.y,
-                        frame.shape[1],
-                        frame.shape[0]
-                    )
+                    if bool(self.settings_manager.get("remote_override_enabled", False)):
+                        # 双机模式：目标走 24910 接管通道（视觉闭环 + 相对位移），
+                        # MouseFollower 那边已经在 update_position 里直接返回，不会碰 Win32。
+                        self._drive_remote_target(sm_res.track_result, sm_res.just_entered_active)
+                    else:
+                        target_hwnd = getattr(cap, "effective_hwnd", cap.hwnd)
+                        self.mouse_follower.update_position(
+                            target_hwnd,
+                            sm_res.track_result.x,
+                            sm_res.track_result.y,
+                            frame.shape[1],
+                            frame.shape[0]
+                        )
 
                 if in_active_session:
                     offset_time = now - session_start_perf
@@ -856,6 +963,7 @@ class GlobalWebEngine:
                     in_active_session = False
                     self.logger.end_session()
                     self.mouse_follower.on_game_ended()
+                    self._stop_remote_session("game_end")
 
                     # 触发即时回放录像
                     if self.settings_manager.get("replay_record_enabled", True):
@@ -1025,6 +1133,23 @@ class GlobalWebEngine:
                 "angle_deg": round(deg, 1)
             }
 
+    def get_remote_status(self) -> dict:
+        """双机模式状态（只读快照，供 /api/status 与 UI 用）。"""
+        enabled = bool(self.settings_manager.get("remote_override_enabled", False))
+        capturer = self.capturer
+        source_stats = capturer.stats() if hasattr(capturer, "stats") else None
+        controller = self.remote_controller
+        return {
+            "enabled": enabled,
+            "host": str(self.settings_manager.get("remote_override_host", "127.0.0.1")),
+            "port": int(self.settings_manager.get("remote_override_port", 24910)),
+            "frame_source": source_stats,
+            "session_active": self._remote_session_active,
+            "controller": controller.status() if controller is not None else None,
+            "client": self.remote_client.stats() if self.remote_client is not None else None,
+            "error": self.remote_error,
+        }
+
     def get_status(self):
         with self.lock:
             now = time.perf_counter()
@@ -1043,6 +1168,7 @@ class GlobalWebEngine:
                 "target_hwnd": self.target_hwnd,
                 "is_capturing": self.is_capturing,
                 "capture_mode": self.capture_mode,
+                "remote": self.get_remote_status(),
                 "fps": round(self.fps, 1),
                 "performance": {
                     "opencv_threads": cv2.getNumThreads(),
@@ -1385,6 +1511,35 @@ HTML_PAGE = """<!DOCTYPE html>
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="switch-row" style="margin-left: 30px;">
+                    <div class="switch-label">
+                        <label for="chk-remote-override">双机模式（共享内存取图 + 接管通道）</label>
+                        <span class="switch-desc">画面从 Windows 共享内存 <b>LocalKVM_Frame_v1</b> 读（maple 写入的 1366×768 还原帧），鼠标通过回环 TCP NDJSON 接管通道发相对位移与点击。<b>开启后本机不抓游戏窗口、不调用任何 Win32 鼠标合成 API</b>；对端需先启动 override_server。默认关闭</span>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="chk-remote-override" onchange="updateRemoteControls(); saveSettings()">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div id="row-remote-host" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-remote-host">接管通道地址</label>
+                    <div style="display:flex; gap:8px;">
+                        <input type="text" id="inp-remote-host" value="127.0.0.1" style="flex:2;" onchange="saveSettings()">
+                        <input type="number" id="inp-remote-port" value="24910" min="1" max="65535" style="flex:1;" onchange="saveSettings()">
+                    </div>
+                    <span class="switch-desc">maple 的 <code>override_server.py</code> 监听地址与端口。看门狗 TTL 2 s，心跳 500 ms；对端超时未收到心跳会自动归还控制权</span>
+                </div>
+                <div id="row-remote-template" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-remote-template">游戏指针模板（PNG 路径）</label>
+                    <input type="text" id="inp-remote-template" placeholder="留空 = 只用微动帧差定位" style="width:100%;" onchange="saveSettings()">
+                    <span class="switch-desc">用于首帧模板匹配（置信度阈值 0.85）。留空时每步都靠「微动 + 帧差」定位，慢一些且更容易被动画干扰</span>
+                </div>
+                <div id="row-remote-params" class="form-group" style="margin: 8px 0 10px 30px;">
+                    <label for="inp-remote-damping">闭环阻尼：<span id="remote-damping-value">0.72</span>
+                        <span class="switch-desc">每步只走「剩余误差 × 阻尼」，天然先快后慢；单步封顶 80 px，误差 ≤3 px 判定到位</span></label>
+                    <input type="range" id="inp-remote-damping" min="0.4" max="0.9" step="0.02" value="0.72"
+                           style="width: 100%;" oninput="updateRemoteControls()" onchange="saveSettings()">
+                </div>
                 <div id="row-mouse-target-filter" class="form-group" style="margin: 8px 0 10px 30px;">
                     <label for="inp-mouse-target-filter">目标低通：<span id="mouse-target-filter-value">关闭</span>
                         <span class="switch-desc">对识别目标做一阶平滑，去掉 16–50 fps 采样与框中心抖动带来的「抽」。实测 4 局真人在 40 ms 尺度的急转（&gt;45°）占比 0.00–0.02，我们现状 0.12；<b>damped + 80 ms</b> 可降到 0.017，落进真人区间，代价是跟随误差 p50 约 7→12 px。想更像人就开，想更准就关</span></label>
@@ -1642,6 +1797,17 @@ HTML_PAGE = """<!DOCTYPE html>
             document.getElementById('mouse-output-hz-value').textContent = `${value} Hz`;
         }
 
+        function updateRemoteControls() {
+            const on = document.getElementById('chk-remote-override').checked;
+            ['row-remote-host', 'row-remote-template', 'row-remote-params'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.style.display = on ? '' : 'none';
+            });
+            const damping = Number(document.getElementById('inp-remote-damping').value) || 0.72;
+            const label = document.getElementById('remote-damping-value');
+            if (label) label.textContent = damping.toFixed(2);
+        }
+
         function updatePauseRateLabel() {
             const value = Number(document.getElementById('inp-mouse-pause-rate').value) || 0;
             document.getElementById('mouse-pause-rate-value').textContent =
@@ -1773,6 +1939,16 @@ HTML_PAGE = """<!DOCTYPE html>
                 updateOutputHzLabel();
                 document.getElementById('chk-mouse-pause').checked = (data.mouse_pause_enabled !== false);
                 document.getElementById('chk-mouse-relative').checked = (data.mouse_relative_mode === true);
+                document.getElementById('chk-remote-override').checked = (data.remote_override_enabled === true);
+                const rHost = document.getElementById('inp-remote-host');
+                if (rHost && document.activeElement !== rHost) rHost.value = String(data.remote_override_host ?? '127.0.0.1');
+                const rPort = document.getElementById('inp-remote-port');
+                if (rPort && document.activeElement !== rPort) rPort.value = Number(data.remote_override_port) || 24910;
+                const rTpl = document.getElementById('inp-remote-template');
+                if (rTpl && document.activeElement !== rTpl) rTpl.value = String(data.remote_cursor_template ?? '');
+                const rDamp = Number(data.remote_damping);
+                document.getElementById('inp-remote-damping').value = Number.isFinite(rDamp) ? Math.max(0.4, Math.min(0.9, rDamp)) : 0.72;
+                updateRemoteControls();
                 const pauseRate = Number(data.mouse_pause_rate_hz);
                 document.getElementById('inp-mouse-pause-rate').value = Number.isFinite(pauseRate) ? Math.max(0, Math.min(2, pauseRate)) : 0.4;
                 updatePauseRateLabel();
@@ -1826,6 +2002,11 @@ HTML_PAGE = """<!DOCTYPE html>
                 mouse_output_hz: Math.max(60, Math.min(250, Number(document.getElementById('inp-mouse-output-hz').value) || 250)),
                 mouse_pause_enabled: document.getElementById('chk-mouse-pause').checked,
                 mouse_relative_mode: document.getElementById('chk-mouse-relative').checked,
+                remote_override_enabled: document.getElementById('chk-remote-override').checked,
+                remote_override_host: (document.getElementById('inp-remote-host').value || '127.0.0.1').trim(),
+                remote_override_port: Math.max(1, Math.min(65535, Number(document.getElementById('inp-remote-port').value) || 24910)),
+                remote_cursor_template: (document.getElementById('inp-remote-template').value || '').trim(),
+                remote_damping: Number(document.getElementById('inp-remote-damping').value) || 0.72,
                 mouse_pause_rate_hz: Math.max(0, Math.min(2, Number(document.getElementById('inp-mouse-pause-rate').value) || 0)),
                 mouse_pause_ms: Math.max(40, Math.min(200, Number(document.getElementById('inp-mouse-pause-ms').value) || 60)),
                 mouse_feedforward_enabled: document.getElementById('chk-mouse-feedforward').checked,
