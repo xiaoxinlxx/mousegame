@@ -6,6 +6,7 @@
 ### 本次：双机模式入口上移（D-055 附，2026-12-09）
 - 用户反馈「找不到按钮」：控件在，但排在「自动化与热键配置」卡片第 5 张的中后段。已整块移到「目标窗口选择」卡片（`btn-group` 之后），加分隔标题「或改用双机模式」；纯 DOM 移动，所有 id 不变，`updateRemoteControls`/`loadSettings` 未改。
 - 验证：`py_compile` 通过；重启后页面顺序 `window-select`(170) → 标题(177) → `chk-remote-override`(185) → 地址(192) → 阻尼(205) → 画面显示(219)，原位置已清空；`web_gui_server.py` 行尾 2764/2764 全 CRLF。
+- 顺手修两个洞：① `open_frame_source` 在「双机 + 共享内存打不开 + hwnd>0」时会回退本地抓屏，违反「全程不抓本机窗口」——改为直接返回 `None`；② 勾选开关后帧源不切换——`update_settings` 检测变化，IDLE 立即重建，追踪中只提示。测试 19 + 34 全绿。
 
 ### 上轮：双机硬件模式 —— 共享内存取图 + 24910 NDJSON 接管（D-055）
 - 新增 `tracker/shared_frame_source.py`：读 Windows 命名共享内存 `LocalKVM_Frame_v1`（maple 写入的 1366×768 还原帧）。布局自适应（magic 头 / 裸帧）、**读前读后 seq 一致**才认（`bit1` 时再要求偶数）防撕裂、双缓冲按 slot 取、`stride` 填充与 4 通道取前 3；接口与 `ThreadedWindowCapture` 对齐（`read`/`wait_new_frame`/`close`/`capture_mode`）。

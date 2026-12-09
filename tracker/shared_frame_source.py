@@ -475,8 +475,9 @@ def open_frame_source(settings, hwnd: int = 0, target_fps: float = 60.0):
         if source.available:
             return source
         source.close()
-        if not hwnd:
-            return None
+        # 双机模式的硬约束：共享内存打不开就直接报错，绝不回退本地窗口抓屏。
+        # 用户要求全程不抓本机游戏窗口；此时即使 hwnd > 0，那也是上次残留的窗口。
+        return None
 
     if not hwnd:
         return None

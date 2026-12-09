@@ -14,6 +14,7 @@ from tracker.shared_frame_source import (
     MAGIC,
     FrameSourceError,
     SharedFrameReader,
+    open_frame_source,
     parse_layout,
 )
 
@@ -256,6 +257,28 @@ class SlotTests(unittest.TestCase):
         frame, _seq, torn = reader.read()
         self.assertFalse(torn)
         self.assertTrue(np.all(frame == 7), "越界槽号应取模到有效槽")
+
+
+class OpenFrameSourceTests(unittest.TestCase):
+    """双机模式的硬约束：共享内存打不开时绝不回退本地窗口抓屏。"""
+
+    def test_remote_mode_never_falls_back_to_local_capture(self):
+        settings = {
+            "remote_override_enabled": True,
+            "remote_shm_name": "LocalKVM_Definitely_Not_Exist_v1",
+            "remote_frame_width": 1366,
+            "remote_frame_height": 768,
+            "remote_frame_channels": 3,
+        }
+        # 即使带着一个「上次残留」的 hwnd，也不能退到 ThreadedWindowCapture
+        self.assertIsNone(open_frame_source(settings, hwnd=12345, target_fps=30.0))
+
+    def test_local_mode_without_hwnd_returns_none(self):
+        self.assertIsNone(open_frame_source({"remote_override_enabled": False}, hwnd=0))
+
+    def test_remote_flag_defaults_to_false(self):
+        # 没有这个键时必须按本地模式走（hwnd=0 -> None），不能默认进双机
+        self.assertIsNone(open_frame_source({}, hwnd=0))
 
 
 if __name__ == "__main__":

@@ -692,5 +692,38 @@ class EndToEndTests(unittest.TestCase):
         self.assertFalse(client.active)
 
 
+class RemoteToggleTests(unittest.TestCase):
+    """开关切换后要重建帧源，追踪中只给提示不换 capturer。"""
+
+    def _fake(self, state="IDLE"):
+        class Fake:
+            pass
+
+        f = Fake()
+        f.state_name = state
+        f.target_hwnd = 0
+        f.target_title = ""
+        f.remote_error = None
+        f.calls = []
+        f.set_target = lambda hwnd, title: f.calls.append((hwnd, title))
+        return f
+
+    def test_idle_rebuilds_frame_source(self):
+        from tools.web_gui_server import GlobalWebEngine
+
+        f = self._fake("IDLE")
+        GlobalWebEngine._apply_remote_toggle(f, True)
+        self.assertEqual(f.calls, [(0, "")], "IDLE 时应立即重建帧源")
+        self.assertIsNone(f.remote_error)
+
+    def test_running_only_warns(self):
+        from tools.web_gui_server import GlobalWebEngine
+
+        f = self._fake("ACTIVE")
+        GlobalWebEngine._apply_remote_toggle(f, True)
+        self.assertEqual(f.calls, [], "追踪中不能换 capturer")
+        self.assertIn("正在追踪", f.remote_error or "")
+
+
 if __name__ == "__main__":
     unittest.main()

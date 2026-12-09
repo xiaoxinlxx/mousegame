@@ -1206,7 +1206,25 @@ class GlobalWebEngine:
         return s
 
     def update_settings(self, new_settings: dict):
-        return self.settings_manager.save(new_settings)
+        before = bool(self.settings_manager.get("remote_override_enabled", False))
+        saved = self.settings_manager.save(new_settings)
+        after = bool(self.settings_manager.get("remote_override_enabled", False))
+        if before != after:
+            self._apply_remote_toggle(after)
+        return saved
+
+    def _apply_remote_toggle(self, enabled: bool):
+        """双机模式开关变化后重建帧源。
+
+        IDLE 时立即重建（画面来源跟着变，用户不必再点一次「锁定监视」）；
+        追踪中只给提示，等停止后再切，避免在主循环读帧时把 capturer 换掉。
+        """
+        if self.state_name != "IDLE":
+            self.remote_error = "双机模式已切换，但当前正在追踪 —— 停止后再开始才会更换画面来源"
+            return
+        self.remote_error = None
+        if self.target_hwnd or enabled:
+            self.set_target(self.target_hwnd, self.target_title)
 
 global_engine = None  # Importing preview/tests must not start YOLO/input workers.
 
