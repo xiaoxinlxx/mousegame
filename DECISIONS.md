@@ -2250,3 +2250,21 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   必要时把 `remote_damping` 降到 0.6 附近。
 - **本机不做任何鼠标动作**这一点，只有代码路径保证（`_write_cursor`/`update_position` 早退），
   实机建议用 `SetWindowsHookEx` 或日志再确认一次。
+
+### D-055 附：双机模式入口上移（2026-12-09）
+
+用户反馈「找不到按钮」。核实后：控件本身在（`#chk-remote-override`），但排在
+「自动化与热键配置」卡片里、相对鼠标模式之后——那是第 5 张卡片的中后段，实际很难找。
+
+**调整**：整块（开关 + 接管地址 + 指针模板 + 闭环阻尼）移到「目标窗口选择」卡片内、
+`btn-group` 之后，并加一行分隔标题「或改用双机模式（画面不取自本机窗口，鼠标走接管通道）」。
+理由：双机模式本质是**替代「选窗口」这个动作**，放在同一张卡片里符合直觉。
+
+**技术细节**：纯 DOM 移动，所有 id 未变（`#chk-remote-override`、`#inp-remote-host`、
+`#inp-remote-port`、`#inp-remote-template`、`#inp-remote-damping`），
+`updateRemoteControls()` / `loadSettings()` 一行没改；`web_gui_server.py` 是纯 CRLF，
+用二进制读写搬运（行尾复核 2764/2764 全 CRLF），并去掉原处的二级缩进 `margin-left:30px`。
+
+**验证**：`py_compile` 通过；重启服务后抓页面，控件顺序为
+`window-select`(170) → 分隔标题(177) → `chk-remote-override`(185) → 地址(192) → 阻尼(205)
+→ `chk-show-boxes`(219)，原位置（330 附近）不再出现。

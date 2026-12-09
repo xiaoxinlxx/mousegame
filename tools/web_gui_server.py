@@ -1385,6 +1385,38 @@ HTML_PAGE = """<!DOCTYPE html>
                     <button class="btn-secondary" onclick="fetchWindows()">刷新列表</button>
                     <button class="btn-primary" onclick="bindWindow()">锁定监视</button>
                 </div>
+                <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 0.8rem; color: var(--text-secondary);">
+                    或改用双机模式（画面不取自本机窗口，鼠标走接管通道）
+                </div>
+                <div class="switch-row" style="margin-top: 4px;">
+                    <div class="switch-label">
+                        <label for="chk-remote-override">双机模式（共享内存取图 + 接管通道）</label>
+                        <span class="switch-desc">画面从 Windows 共享内存 <b>LocalKVM_Frame_v1</b> 读（maple 写入的 1366×768 还原帧），鼠标通过回环 TCP NDJSON 接管通道发相对位移与点击。<b>开启后本机不抓游戏窗口、不调用任何 Win32 鼠标合成 API</b>；对端需先启动 override_server。默认关闭</span>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="chk-remote-override" onchange="updateRemoteControls(); saveSettings()">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div id="row-remote-host" class="form-group" style="margin: 8px 0 10px 0;">
+                    <label for="inp-remote-host">接管通道地址</label>
+                    <div style="display:flex; gap:8px;">
+                        <input type="text" id="inp-remote-host" value="127.0.0.1" style="flex:2;" onchange="saveSettings()">
+                        <input type="number" id="inp-remote-port" value="24910" min="1" max="65535" style="flex:1;" onchange="saveSettings()">
+                    </div>
+                    <span class="switch-desc">maple 的 <code>override_server.py</code> 监听地址与端口。看门狗 TTL 2 s，心跳 500 ms；对端超时未收到心跳会自动归还控制权</span>
+                </div>
+                <div id="row-remote-template" class="form-group" style="margin: 8px 0 10px 0;">
+                    <label for="inp-remote-template">游戏指针模板（PNG 路径）</label>
+                    <input type="text" id="inp-remote-template" placeholder="留空 = 只用微动帧差定位" style="width:100%;" onchange="saveSettings()">
+                    <span class="switch-desc">用于首帧模板匹配（置信度阈值 0.85）。留空时每步都靠「微动 + 帧差」定位，慢一些且更容易被动画干扰</span>
+                </div>
+                <div id="row-remote-params" class="form-group" style="margin: 8px 0 10px 0;">
+                    <label for="inp-remote-damping">闭环阻尼：<span id="remote-damping-value">0.72</span>
+                        <span class="switch-desc">每步只走「剩余误差 × 阻尼」，天然先快后慢；单步封顶 80 px，误差 ≤3 px 判定到位</span></label>
+                    <input type="range" id="inp-remote-damping" min="0.4" max="0.9" step="0.02" value="0.72"
+                           style="width: 100%;" oninput="updateRemoteControls()" onchange="saveSettings()">
+                </div>
             </div>
 
             <!-- 识别框显示设置 -->
@@ -1510,35 +1542,6 @@ HTML_PAGE = """<!DOCTYPE html>
                         <input type="checkbox" id="chk-mouse-relative" onchange="saveSettings()">
                         <span class="slider"></span>
                     </label>
-                </div>
-                <div class="switch-row" style="margin-left: 30px;">
-                    <div class="switch-label">
-                        <label for="chk-remote-override">双机模式（共享内存取图 + 接管通道）</label>
-                        <span class="switch-desc">画面从 Windows 共享内存 <b>LocalKVM_Frame_v1</b> 读（maple 写入的 1366×768 还原帧），鼠标通过回环 TCP NDJSON 接管通道发相对位移与点击。<b>开启后本机不抓游戏窗口、不调用任何 Win32 鼠标合成 API</b>；对端需先启动 override_server。默认关闭</span>
-                    </div>
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="chk-remote-override" onchange="updateRemoteControls(); saveSettings()">
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div id="row-remote-host" class="form-group" style="margin: 8px 0 10px 30px;">
-                    <label for="inp-remote-host">接管通道地址</label>
-                    <div style="display:flex; gap:8px;">
-                        <input type="text" id="inp-remote-host" value="127.0.0.1" style="flex:2;" onchange="saveSettings()">
-                        <input type="number" id="inp-remote-port" value="24910" min="1" max="65535" style="flex:1;" onchange="saveSettings()">
-                    </div>
-                    <span class="switch-desc">maple 的 <code>override_server.py</code> 监听地址与端口。看门狗 TTL 2 s，心跳 500 ms；对端超时未收到心跳会自动归还控制权</span>
-                </div>
-                <div id="row-remote-template" class="form-group" style="margin: 8px 0 10px 30px;">
-                    <label for="inp-remote-template">游戏指针模板（PNG 路径）</label>
-                    <input type="text" id="inp-remote-template" placeholder="留空 = 只用微动帧差定位" style="width:100%;" onchange="saveSettings()">
-                    <span class="switch-desc">用于首帧模板匹配（置信度阈值 0.85）。留空时每步都靠「微动 + 帧差」定位，慢一些且更容易被动画干扰</span>
-                </div>
-                <div id="row-remote-params" class="form-group" style="margin: 8px 0 10px 30px;">
-                    <label for="inp-remote-damping">闭环阻尼：<span id="remote-damping-value">0.72</span>
-                        <span class="switch-desc">每步只走「剩余误差 × 阻尼」，天然先快后慢；单步封顶 80 px，误差 ≤3 px 判定到位</span></label>
-                    <input type="range" id="inp-remote-damping" min="0.4" max="0.9" step="0.02" value="0.72"
-                           style="width: 100%;" oninput="updateRemoteControls()" onchange="saveSettings()">
                 </div>
                 <div id="row-mouse-target-filter" class="form-group" style="margin: 8px 0 10px 30px;">
                     <label for="inp-mouse-target-filter">目标低通：<span id="mouse-target-filter-value">关闭</span>
