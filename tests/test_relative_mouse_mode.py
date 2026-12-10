@@ -238,7 +238,7 @@ class RelativeModeLoopTest(unittest.TestCase):
         self.settings.save({
             "mouse_control_enabled": True,
             "mouse_humanized_enabled": True,
-            "mouse_motion_backend": "damped",
+            "mouse_motion_backend": "bezier",
             "mouse_output_hz": 250,
             "mouse_pause_enabled": False,
             "mouse_relative_mode": True,

@@ -1,0 +1,179 @@
+{
+  "done_info": {
+    "ok": true,
+    "totalFrames": 1905
+  },
+  "levels": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "summary": {
+    "v2": {
+      "overall": {
+        "pos_frames": 1400,
+        "raw_det_pct": 0.0,
+        "track_pct": 96.07,
+        "hit25_pct": 86.93,
+        "hit15_pct": 75.14,
+        "err_mean_px": 9.74,
+        "err_p50_px": 5.6,
+        "err_p90_px": 24.15,
+        "neg_frames": 165,
+        "fp_pct": 38.79,
+        "mean_ms": 11.32
+      },
+      "by_level": {
+        "1": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 91.43,
+          "hit25_pct": 73.57,
+          "hit15_pct": 55.36,
+          "err_mean_px": 16.05,
+          "err_p50_px": 11.87,
+          "err_p90_px": 33.2,
+          "neg_frames": 33,
+          "fp_pct": 21.21,
+          "mean_ms": 12.65
+        },
+        "2": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 94.64,
+          "hit25_pct": 80.36,
+          "hit15_pct": 69.64,
+          "err_mean_px": 11.87,
+          "err_p50_px": 7.42,
+          "err_p90_px": 29.72,
+          "neg_frames": 33,
+          "fp_pct": 69.7,
+          "mean_ms": 11.93
+        },
+        "3": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 96.07,
+          "hit25_pct": 82.5,
+          "hit15_pct": 58.57,
+          "err_mean_px": 13.67,
+          "err_p50_px": 11.03,
+          "err_p90_px": 27.6,
+          "neg_frames": 33,
+          "fp_pct": 27.27,
+          "mean_ms": 11.26
+        },
+        "4": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 98.57,
+          "hit25_pct": 98.57,
+          "hit15_pct": 94.64,
+          "err_mean_px": 3.81,
+          "err_p50_px": 2.46,
+          "err_p90_px": 10.12,
+          "neg_frames": 33,
+          "fp_pct": 27.27,
+          "mean_ms": 10.58
+        },
+        "5": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 99.64,
+          "hit25_pct": 99.64,
+          "hit15_pct": 97.5,
+          "err_mean_px": 3.99,
+          "err_p50_px": 2.45,
+          "err_p90_px": 9.86,
+          "neg_frames": 33,
+          "fp_pct": 48.48,
+          "mean_ms": 10.21
+        }
+      }
+    },
+    "v3": {
+      "overall": {
+        "pos_frames": 1400,
+        "raw_det_pct": 0.0,
+        "track_pct": 99.93,
+        "hit25_pct": 99.57,
+        "hit15_pct": 97.29,
+        "err_mean_px": 3.41,
+        "err_p50_px": 2.12,
+        "err_p90_px": 7.47,
+        "neg_frames": 165,
+        "fp_pct": 38.18,
+        "mean_ms": 12.74
+      },
+      "by_level": {
+        "1": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 100.0,
+          "hit25_pct": 99.64,
+          "hit15_pct": 95.0,
+          "err_mean_px": 5.06,
+          "err_p50_px": 3.38,
+          "err_p90_px": 11.01,
+          "neg_frames": 33,
+          "fp_pct": 24.24,
+          "mean_ms": 14.15
+        },
+        "2": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 100.0,
+          "hit25_pct": 98.57,
+          "hit15_pct": 93.57,
+          "err_mean_px": 4.37,
+          "err_p50_px": 2.67,
+          "err_p90_px": 9.58,
+          "neg_frames": 33,
+          "fp_pct": 57.58,
+          "mean_ms": 12.63
+        },
+        "3": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 100.0,
+          "hit25_pct": 100.0,
+          "hit15_pct": 98.93,
+          "err_mean_px": 3.63,
+          "err_p50_px": 3.03,
+          "err_p90_px": 6.77,
+          "neg_frames": 33,
+          "fp_pct": 24.24,
+          "mean_ms": 12.43
+        },
+        "4": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 99.64,
+          "hit25_pct": 99.64,
+          "hit15_pct": 98.93,
+          "err_mean_px": 2.23,
+          "err_p50_px": 1.49,
+          "err_p90_px": 4.58,
+          "neg_frames": 33,
+          "fp_pct": 42.42,
+          "mean_ms": 12.25
+        },
+        "5": {
+          "pos_frames": 280,
+          "raw_det_pct": 0.0,
+          "track_pct": 100.0,
+          "hit25_pct": 100.0,
+          "hit15_pct": 100.0,
+          "err_mean_px": 1.77,
+          "err_p50_px": 1.35,
+          "err_p90_px": 3.95,
+          "neg_frames": 33,
+          "fp_pct": 42.42,
+          "mean_ms": 12.24
+        }
+      }
+    }
+  }
+}

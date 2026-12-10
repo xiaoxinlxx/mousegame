@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-10（D-063）
+最后更新：2026-12-10（D-064）
 
 > **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
 
@@ -21,7 +21,13 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-10，D-063）：完成双机视觉伺服 2-DOF 延迟补偿、分轴 RLS 增益自适应与 `[60, 160] ms` 有界在线延迟估计优化，用户指定的全部基准红线一次性达标。**
+- **本轮（2026-12-10，D-064）：移除 `abcurves` 与 `damped` 本地模式 + 采满 3,000 张 HTML 合成样本合流训出 `models/lie_yolo11n_temporal_v3.pt` + 建成 HTML 1~5 档 70 图形自动化靶场 `tools/eval_html_sim_range.py`，全量单测 397/397 全绿。**
+  - **本地模式清理**：删除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 与对应 UI/配置键，本地拟人仅保留 `bezier`，全量单测不再受缺 `numba` 阻塞（**397/397 全绿**）。
+  - **v2 vs v3 核心对照（均未覆盖现役 `models/lie_yolo11n_temporal.pt`）**：
+    - **10 段真实盲测视频（`#65~#73` + `cycle_00065.avi`）**：`v2` `TRACK=99.35% / jitter=1.50px / 74.7 FPS` vs `v3` `TRACK=99.36% / jitter=2.03px / 74.4 FPS`（均远超 `legacy` 的 `92.34% / 3.46px / 37.6 FPS`）。
+    - **HTML 1~5 挡位全 70 图形靶场（1,400 正样本帧 + 165 纯水波纹负样本帧）**：`v2` `TRACK=96.07% / hit@25=86.93% / hit@15=75.14% / err_mean=9.74px` vs `v3` **`TRACK=99.93% / hit@25=99.57% / hit@15=97.29% / err_mean=3.41px`**（3 档水波纹 `hit@15` `58.6%→98.9%`，5 档 `100% / err_p50=1.35px`）；纯水波纹低阈值（`conf=0.20`）误报率两者相近（`38.8% vs 38.2%`）。
+  - **接手第一步**：等用户确认是否将 `models/lie_yolo11n_temporal_v3.pt` 替换为默认主力权重 `models/lie_yolo11n_temporal.pt`（或先在网页端手选 `lie_yolo11n_temporal_v3.pt` 实机试跑对比）；如需进一步压低真实视频抖动或空盘水波纹低置信误报，可做真实样本上采样微调或提高 `LIE_TEMPORAL_CONF` 门槛。
+- **上轮（2026-12-10，D-063）：完成双机视觉伺服 2-DOF 延迟补偿、分轴 RLS 增益自适应与 `[60, 160] ms` 有界在线延迟估计优化，用户指定的全部基准红线一次性达标。**
   - **改动范围**：`tools/remote_override.py` + 同步默认参数至 `web_settings.json` / `tools/input_controller.py` / `tools/web_gui_server.py`（`remote_feedforward_lead_s=0.078`, `remote_kp=9.0`, `remote_vel_tau_s=0.024`, `remote_target_smooth_s=0.022`, `remote_drift_corr_gain=0.32`）；`tests/test_bench_visual_servo.py` 新增 3 项验收红线测试（共 7 项）。
   - **基准 A/B（`L=100ms` 纯伺服，`outputs/visual_servo_baseline_pure.json` → `outputs/visual_servo_opt_pure.json`）**：
     - `ramp` `26.34 → 3.20 px / +119.7 → +14.0 ms`；`sinusoid` `50.42 → 11.59 px / +132.3 → +12.6 ms`；`circle` `44.31 → 4.00 px / +129.7 → +1.4 ms`；`random` `48.83 → 16.62 px / +138.0 → +11.8 ms`；`step` `overshoot=0.2%`；

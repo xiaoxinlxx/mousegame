@@ -399,7 +399,7 @@ def main() -> None:
                         help="额外把我们的后端回放到对方的真实目标时间线上（分离帧率与算法差异）")
     parser.add_argument("--replay-fps", type=float, default=0.0,
                         help="回放时模拟的识别帧率（0 = 保持对方原帧率）")
-    parser.add_argument("--backend", default="bezier", choices=["bezier", "damped"])
+    parser.add_argument("--backend", default="bezier", choices=["bezier"])
     parser.add_argument("--speed", type=float, default=1.8)
     parser.add_argument("--lead-ms", type=float, default=20.0)
     parser.add_argument("--coast-ms", type=float, default=100.0)

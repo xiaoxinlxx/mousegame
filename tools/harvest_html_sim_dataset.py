@@ -247,8 +247,9 @@ window.__START_HARVEST__ = async function(scene) {
 def _apply_water_ripple_3frames(
     grays: list[np.ndarray],
     rng: np.random.RandomState,
+    dts: tuple[float, float, float] = (0.0, 0.05, 0.10),
 ) -> list[np.ndarray]:
-    """叠加逼真多频动态水波纹折射扭曲（三帧相位连续演进，模拟强水波干扰）。"""
+    """叠加逼真多频动态水波纹折射扭曲（三帧按实际时间跨度连续演进，模拟强水波干扰）。"""
     h, w = grays[0].shape
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     # 两组交叉行波 + 一组局部环形涟漪（克制幅值，在原版着色器 3/4/5 档水波纹之上做逼真微扰）
@@ -267,7 +268,6 @@ def _apply_water_ripple_3frames(
     r_ph = rng.uniform(0, math.tau)
 
     out = []
-    dts = (0.0, 0.05, 0.10)
     for g, t_step in zip(grays, dts):
         dx = (
             amp1 * np.sin(xx * kx1 + yy * ky1 + ph1 + omega1 * t_step)
@@ -408,6 +408,8 @@ def main() -> int:
     html_bytes = hooked_html.encode("utf-8")
 
     rng = np.random.RandomState(args.seed)
+    sample_lock = threading.Lock()
+    shared_asm = TemporalAssembler(far_lag_ms=100.0, near_lag_ms=50.0, max_reg_width=384)
     done_evt = threading.Event()
     done_info: dict = {}
     stats = {"train_pos": 0, "train_neg": 0, "val_pos": 0, "val_neg": 0, "skipped_reg": 0, "rippled": 0, "reticled": 0}
@@ -463,78 +465,77 @@ def main() -> int:
                     return
                 arr = np.frombuffer(body, dtype=np.uint8).reshape(3, H, W)
                 grays = [arr[0].copy(), arr[1].copy(), arr[2].copy()]
-                # 1) 20% 样本在原版 3/4/5 档水波纹之上叠加额外多频动态水波微扰（双保险）
-                if rng.rand() < 0.20:
-                    grays = _apply_water_ripple_3frames(grays, rng)
-                    stats["rippled"] += 1
-                bgrs = [cv2.cvtColor(g, cv2.COLOR_GRAY2BGR) for g in grays]
-                # 2) 25% 样本叠加独立运动的真实绿色准心（常靠近或穿过真目标中心，测试像素级绿环修补抗遮挡）
-                bbox = meta.get("bbox")
-                if reticle_bgra is not None and rng.rand() < 0.25:
-                    if bbox is not None and rng.rand() < 0.65:
-                        bcx = 0.5 * (bbox[0] + bbox[2]) + rng.uniform(-35, 35)
-                        bcy = 0.5 * (bbox[1] + bbox[3]) + rng.uniform(-35, 35)
-                    else:
-                        bcx, bcy = rng.uniform(60, W - 60), rng.uniform(60, H - 60)
-                    rvx, rvy = rng.uniform(-180, 180), rng.uniform(-180, 180)
-                    dt_n = float(meta.get("dt_near", 0.05))
-                    dt_f = float(meta.get("dt_far", 0.10))
-                    r_pts = [
-                        (bcx - rvx * dt_f, bcy - rvy * dt_f),
-                        (bcx - rvx * dt_n, bcy - rvy * dt_n),
-                        (bcx, bcy),
-                    ]
-                    bgrs = [_overlay_green_reticle(b, reticle_bgra, rx, ry) for b, (rx, ry) in zip(bgrs, r_pts)]
-                    stats["reticled"] += 1
-                # 3) 35% 样本模拟 UVC 采集卡 MJPG 压缩与微模糊
-                if rng.rand() < 0.35:
-                    bgrs = [_degrade_capture(b, rng) for b in bgrs]
-
-                # 4) 走生产级 TemporalAssembler（精确 D-061 逻辑）组装 3 通道时序灰度图
                 dt_n = float(meta.get("dt_near", 0.05))
                 dt_f = float(meta.get("dt_far", 0.10))
-                asm = TemporalAssembler(far_lag_ms=100.0, near_lag_ms=50.0, max_reg_width=384)
-                asm.push_and_assemble(bgrs[0], 10.0 - dt_f)
-                asm.push_and_assemble(bgrs[1], 10.0 - dt_n)
-                tf = asm.push_and_assemble(bgrs[2], 10.0)
-                if not tf.both_valid:
-                    stats["skipped_reg"] += 1
-                else:
-                    split = "val" if meta.get("split") == "val" else "train"
-                    is_neg = bool(meta.get("is_neg"))
-                    stem = f"sim_s{meta.get('stage')}_g{meta.get('shape'):02d}_L{meta.get('level')}_{meta.get('idx'):05d}"
-                    _write_yolo_sample(
-                        out_dir / "images" / split,
-                        out_dir / "labels" / split,
-                        stem,
-                        tf.temporal_bgr,
-                        None if is_neg else bbox,
-                    )
-                    key = f"{split}_{'neg' if is_neg else 'pos'}"
-                    stats[key] += 1
-                    if args.preview_out and len(previews) < 6 and not is_neg and bbox is not None:
-                        vis = tf.temporal_bgr.copy()
-                        x1, y1, x2, y2 = [int(v) for v in bbox]
-                        cv2.rectangle(vis, (x1, y1), (x2, y2), (40, 255, 80), 2)
-                        cv2.putText(
-                            vis,
-                            f"S{meta.get('stage')}-#{meta.get('shape')} L{meta.get('level')}",
-                            (10, 28),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.8,
-                            (80, 255, 140),
-                            2,
+                with sample_lock:
+                    # 1) 20% 样本在原版 3/4/5 档水波纹之上叠加额外多频动态水波微扰（按实际 dt 演进）
+                    if rng.rand() < 0.20:
+                        grays = _apply_water_ripple_3frames(grays, rng, dts=(0.0, max(0.01, dt_f - dt_n), dt_f))
+                        stats["rippled"] += 1
+                    bgrs = [cv2.cvtColor(g, cv2.COLOR_GRAY2BGR) for g in grays]
+                    # 2) 25% 样本叠加独立运动的真实绿色准心（常靠近或穿过真目标中心，测试像素级绿环修补抗遮挡）
+                    bbox = meta.get("bbox")
+                    if reticle_bgra is not None and rng.rand() < 0.25:
+                        if bbox is not None and rng.rand() < 0.65:
+                            bcx = 0.5 * (bbox[0] + bbox[2]) + rng.uniform(-35, 35)
+                            bcy = 0.5 * (bbox[1] + bbox[3]) + rng.uniform(-35, 35)
+                        else:
+                            bcx, bcy = rng.uniform(60, W - 60), rng.uniform(60, H - 60)
+                        rvx, rvy = rng.uniform(-180, 180), rng.uniform(-180, 180)
+                        r_pts = [
+                            (bcx - rvx * dt_f, bcy - rvy * dt_f),
+                            (bcx - rvx * dt_n, bcy - rvy * dt_n),
+                            (bcx, bcy),
+                        ]
+                        bgrs = [_overlay_green_reticle(b, reticle_bgra, rx, ry) for b, (rx, ry) in zip(bgrs, r_pts)]
+                        stats["reticled"] += 1
+                    # 3) 35% 样本模拟 UVC 采集卡 MJPG 压缩与微模糊
+                    if rng.rand() < 0.35:
+                        bgrs = [_degrade_capture(b, rng) for b in bgrs]
+
+                    # 4) 复用生产级 TemporalAssembler（精确 D-061 逻辑）组装 3 通道时序灰度图
+                    shared_asm.reset()
+                    shared_asm.push_and_assemble(bgrs[0], 10.0 - dt_f)
+                    shared_asm.push_and_assemble(bgrs[1], 10.0 - dt_n)
+                    tf = shared_asm.push_and_assemble(bgrs[2], 10.0)
+                    if not tf.both_valid:
+                        stats["skipped_reg"] += 1
+                    else:
+                        split = "val" if meta.get("split") == "val" else "train"
+                        is_neg = bool(meta.get("is_neg"))
+                        stem = f"sim_s{meta.get('stage')}_g{meta.get('shape'):02d}_L{meta.get('level')}_{meta.get('idx'):05d}"
+                        _write_yolo_sample(
+                            out_dir / "images" / split,
+                            out_dir / "labels" / split,
+                            stem,
+                            tf.temporal_bgr,
+                            None if is_neg else bbox,
                         )
-                        previews.append(cv2.resize(vis, (375, 250)))
-                done_cnt = stats["train_pos"] + stats["train_neg"] + stats["val_pos"] + stats["val_neg"]
-                if done_cnt > 0 and done_cnt % 200 == 0:
-                    dt_el = time.perf_counter() - t_start
-                    print(
-                        f"[harvest] {done_cnt}/{args.total} ({done_cnt/max(dt_el,1e-3):.1f} img/s) "
-                        f"train=+{stats['train_pos']}/-{stats['train_neg']} val=+{stats['val_pos']}/-{stats['val_neg']} "
-                        f"rippled={stats['rippled']} reticled={stats['reticled']} skip_reg={stats['skipped_reg']}",
-                        flush=True,
-                    )
+                        key = f"{split}_{'neg' if is_neg else 'pos'}"
+                        stats[key] += 1
+                        if args.preview_out and len(previews) < 6 and not is_neg and bbox is not None:
+                            vis = tf.temporal_bgr.copy()
+                            x1, y1, x2, y2 = [int(v) for v in bbox]
+                            cv2.rectangle(vis, (x1, y1), (x2, y2), (40, 255, 80), 2)
+                            cv2.putText(
+                                vis,
+                                f"S{meta.get('stage')}-#{meta.get('shape')} L{meta.get('level')}",
+                                (10, 28),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.8,
+                                (80, 255, 140),
+                                2,
+                            )
+                            previews.append(cv2.resize(vis, (375, 250)))
+                    done_cnt = stats["train_pos"] + stats["train_neg"] + stats["val_pos"] + stats["val_neg"]
+                    if done_cnt > 0 and done_cnt % 200 == 0:
+                        dt_el = time.perf_counter() - t_start
+                        print(
+                            f"[harvest] {done_cnt}/{args.total - args.start_idx} ({done_cnt/max(dt_el,1e-3):.1f} img/s) "
+                            f"train=+{stats['train_pos']}/-{stats['train_neg']} val=+{stats['val_pos']}/-{stats['val_neg']} "
+                            f"rippled={stats['rippled']} reticled={stats['reticled']} skip_reg={stats['skipped_reg']}",
+                            flush=True,
+                        )
                 self._send_empty(200)
                 return
             self._send_empty(404)
@@ -595,6 +596,12 @@ def main() -> int:
             buf.tofile(args.preview_out)
             print(f"[harvest] Saved QC preview to {args.preview_out}", flush=True)
 
+    yaml_path = out_dir / "dataset.yaml"
+    if not yaml_path.exists():
+        yaml_path.write_text(
+            f"path: {out_dir.resolve().as_posix()}\ntrain: images/train\nval: images/val\nnames:\n  0: target\n",
+            encoding="utf-8",
+        )
     elapsed = time.perf_counter() - t_start
     print(f"[harvest] DONE in {elapsed:.1f}s | info={done_info} | stats={stats}", flush=True)
     return 0 if done_info.get("ok") else 1

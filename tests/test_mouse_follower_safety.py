@@ -17,7 +17,6 @@ if PROJECT_ROOT not in sys.path:
 
 from tools import input_controller
 from tools.input_controller import MouseFollower, SettingsManager
-from tools.motion_backends import _load_abcurves
 
 
 class FakeMouseIntegrationTests(unittest.TestCase):
@@ -70,29 +69,18 @@ class FakeMouseIntegrationTests(unittest.TestCase):
             self.follower.condition.notify_all()
 
     def test_each_backend_moves_and_ends_without_real_output(self) -> None:
-        try:
-            _load_abcurves()
-            abc_available = True
-        except ImportError:
-            abc_available = False
-        for backend in ("damped", "bezier", "abcurves"):
-            with self.subTest(backend=backend):
-                self.writes.clear()
-                self.pointer = (100.0, 100.0)
-                self.settings.save({"mouse_motion_backend": backend})
-                self.submit_target()
-                self.wait_until(lambda: self.pointer == (400.0, 260.0), timeout=5.0)
-                status = self.follower.get_motion_status()
-                if backend == "abcurves" and not abc_available:
-                    self.assertEqual(status["active"], "damped")
-                    self.assertIsNotNone(status["error"])
-                else:
-                    self.assertEqual(status["active"], backend)
-                    self.assertIsNone(status["error"])
-                self.follower.on_game_ended()
-                count = len(self.writes)
-                time.sleep(0.05)
-                self.assertEqual(len(self.writes), count, f"{backend} 结束后仍有残留输出")
+        self.writes.clear()
+        self.pointer = (100.0, 100.0)
+        self.settings.save({"mouse_motion_backend": "bezier"})
+        self.submit_target()
+        self.wait_until(lambda: self.pointer == (400.0, 260.0), timeout=5.0)
+        status = self.follower.get_motion_status()
+        self.assertEqual(status["active"], "bezier")
+        self.assertIsNone(status["error"])
+        self.follower.on_game_ended()
+        count = len(self.writes)
+        time.sleep(0.05)
+        self.assertEqual(len(self.writes), count, "bezier 结束后仍有残留输出")
 
     def test_f7_interrupt_stops_pending_motion(self) -> None:
         self.settings.save({"mouse_motion_backend": "bezier"})
@@ -110,7 +98,7 @@ class FakeMouseIntegrationTests(unittest.TestCase):
         self.assertTrue(self.follower.get_motion_status()["error"] is None)
 
     def test_f7_second_press_resumes_current_game(self) -> None:
-        self.settings.save({"mouse_motion_backend": "damped"})
+        self.settings.save({"mouse_motion_backend": "bezier"})
         key_down = {"value": False}
         input_controller.u32.GetAsyncKeyState = lambda vk: 0x8000 if key_down["value"] and vk == 0x76 else 0
         self.submit_target()
@@ -139,7 +127,7 @@ class FakeMouseIntegrationTests(unittest.TestCase):
         key_down["value"] = False
 
     def test_new_game_automatically_resumes_after_f7(self) -> None:
-        self.settings.save({"mouse_motion_backend": "damped"})
+        self.settings.save({"mouse_motion_backend": "bezier"})
         key_down = {"value": False}
         input_controller.u32.GetAsyncKeyState = lambda vk: 0x8000 if key_down["value"] and vk == 0x76 else 0
         self.submit_target()
@@ -173,30 +161,25 @@ class FakeMouseIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.writes), count)
         self.assertFalse(self.follower.is_active)
 
-    def test_optional_backend_failure_falls_back_to_damped(self) -> None:
-        class BrokenABCurves:
+    def test_backend_failure_records_error_safely(self) -> None:
+        class BrokenBezier:
             def __init__(self, *args, **kwargs):
-                raise ImportError("模拟可选依赖缺失")
+                raise RuntimeError("模拟后端异常")
 
-        original = input_controller.ABCurvesMotion
-        input_controller.ABCurvesMotion = BrokenABCurves
-        self.follower.motion_cache.clear()
+        original = input_controller.BezierMotion
+        input_controller.BezierMotion = BrokenBezier
         try:
             self.pointer = (20.0, 30.0)
-            self.settings.save({"mouse_motion_backend": "abcurves"})
+            self.settings.save({"mouse_motion_backend": "bezier"})
             self.submit_target()
             self.wait_until(lambda: self.follower.get_motion_status()["error"] is not None, timeout=3.0)
-            with self.follower.condition:
-                self.follower.pending_target = (400, 260)
-                self.follower.condition.notify_all()
-            self.wait_until(lambda: self.pointer == (400.0, 260.0), timeout=3.0)
             status = self.follower.get_motion_status()
-            self.assertEqual(status["selected"], "abcurves")
-            self.assertEqual(status["active"], "damped")
-            self.assertIn("ImportError", status["error"])
-            self.assertIn("模拟可选依赖缺失", status["error"])
+            self.assertEqual(status["selected"], "bezier")
+            self.assertEqual(status["active"], "error")
+            self.assertIn("RuntimeError", status["error"])
+            self.assertIn("模拟后端异常", status["error"])
         finally:
-            input_controller.ABCurvesMotion = original
+            input_controller.BezierMotion = original
 
     def test_disabled_humanized_mode_keeps_instant_path(self) -> None:
         def fake_get_client_rect(hwnd, rect):

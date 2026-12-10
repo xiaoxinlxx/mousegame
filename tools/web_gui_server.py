@@ -1822,11 +1822,9 @@ HTML_PAGE = """<!DOCTYPE html>
                     </label>
                 </div>
                 <div id="row-mouse-motion-backend" class="form-group" style="margin: 8px 0 10px 30px;">
-                    <label for="sel-mouse-motion-backend">轨迹测试模式：</label>
+                    <label for="sel-mouse-motion-backend">轨迹模式：</label>
                     <select id="sel-mouse-motion-backend" style="width: 100%;" onchange="updateMouseMotionControls(); saveSettings()">
-                        <option value="damped">阻尼跟随（默认 / 回退）</option>
-                        <option value="abcurves">ABCurves Continuous（实验 + 终点校正）</option>
-                        <option value="bezier">HumanCursor 贝塞尔（实验）</option>
+                        <option value="bezier">HumanCursor 贝塞尔</option>
                     </select>
                     <div id="mouse-backend-status" class="switch-desc" style="margin-top: 6px;">等待轨迹运行状态</div>
                 </div>
@@ -1854,7 +1852,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
                 <div id="row-mouse-target-filter" class="form-group" style="margin: 8px 0 10px 30px;">
                     <label for="inp-mouse-target-filter">目标低通：<span id="mouse-target-filter-value">关闭</span>
-                        <span class="switch-desc">对识别目标做一阶平滑，去掉 16–50 fps 采样与框中心抖动带来的「抽」。实测 4 局真人在 40 ms 尺度的急转（&gt;45°）占比 0.00–0.02，我们现状 0.12；<b>damped + 80 ms</b> 可降到 0.017，落进真人区间，代价是跟随误差 p50 约 7→12 px。想更像人就开，想更准就关</span></label>
+                        <span class="switch-desc">对识别目标做一阶平滑，去掉 16–50 fps 采样与框中心抖动带来的「抽」。想更平滑就开，想更准就关（默认关闭）</span></label>
                     <input type="range" id="inp-mouse-target-filter" min="0" max="160" step="10" value="0"
                            style="width: 100%;" oninput="updateTargetFilterLabel()" onchange="saveSettings()">
                 </div>
@@ -1883,7 +1881,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="switch-row" style="margin-left: 30px;">
                     <div class="switch-label">
                         <label for="chk-mouse-feedforward">速度前馈</label>
-                        <span class="switch-desc">按目标速度提前 lead 抵消匀速段滞后（阻尼/贝塞尔）；关闭即退回旧行为</span>
+                        <span class="switch-desc">按目标速度提前 lead 抵消匀速段滞后；关闭即退回旧行为</span>
                     </div>
                     <label class="toggle-switch">
                         <input type="checkbox" id="chk-mouse-feedforward" checked onchange="updateMouseMotionControls(); saveSettings()">
@@ -1920,18 +1918,6 @@ HTML_PAGE = """<!DOCTYPE html>
                         启用后时长按菲茨拟合、弧度按实测弧偏、速度曲线按实测占比；留空=旧轨迹</span></label>
                     <input type="text" id="inp-mouse-bezier-profile" placeholder="outputs/human/rec_xxxx.profile.json"
                            style="width: 100%;" onchange="saveSettings()">
-                </div>
-                <div id="row-mouse-abcurves-rate" class="form-group" style="margin: 8px 0 10px 30px;">
-                    <label for="inp-mouse-abcurves-rate">ABCurves 模型时间倍率：<span id="mouse-abcurves-rate-value">2.5×</span>
-                        <span class="switch-desc">补偿学习模型的起步迟滞与偏慢速度，与轨迹速度叠乘</span></label>
-                    <input type="range" id="inp-mouse-abcurves-rate" min="0.5" max="8.0" step="0.1" value="2.5"
-                           style="width: 100%;" oninput="updateABCurvesRateLabel()" onchange="saveSettings()">
-                </div>
-                <div id="row-mouse-abcurves-catchup" class="form-group" style="margin: 8px 0 10px 30px;">
-                    <label for="inp-mouse-abcurves-catchup">ABCurves 追赶增益：<span id="mouse-abcurves-catchup-value">5.0</span>
-                        <span class="switch-desc">误差按指数速度收敛（1/s）；0 为纯模型行为。调大响应更快，但过高可能过冲或抖动</span></label>
-                    <input type="range" id="inp-mouse-abcurves-catchup" min="0" max="20" step="0.5" value="5"
-                           style="width: 100%;" oninput="updateABCurvesCatchupLabel()" onchange="saveSettings()">
                 </div>
                 <div class="form-group" style="margin-top: 8px;">
                     <label for="inp-mouse-hotkey">暂停 / 恢复按键 (小游戏中按下停止，松开再按恢复)：</label>
@@ -2094,16 +2080,6 @@ HTML_PAGE = """<!DOCTYPE html>
             document.getElementById('mouse-motion-speed-value').textContent = `${Number(slider.value).toFixed(1)}×`;
         }
 
-        function updateABCurvesRateLabel() {
-            const slider = document.getElementById('inp-mouse-abcurves-rate');
-            document.getElementById('mouse-abcurves-rate-value').textContent = `${Number(slider.value).toFixed(1)}×`;
-        }
-
-        function updateABCurvesCatchupLabel() {
-            const slider = document.getElementById('inp-mouse-abcurves-catchup');
-            document.getElementById('mouse-abcurves-catchup-value').textContent = Number(slider.value).toFixed(1);
-        }
-
         function updateOutputHzLabel() {
             const value = Number(document.getElementById('inp-mouse-output-hz').value) || 120;
             document.getElementById('mouse-output-hz-value').textContent = `${value} Hz`;
@@ -2135,29 +2111,19 @@ HTML_PAGE = """<!DOCTYPE html>
             const enabled = document.getElementById('chk-mouse-humanized').checked;
             const backendRow = document.getElementById('row-mouse-motion-backend');
             const speedRow = document.getElementById('row-mouse-motion-speed');
-            const rateRow = document.getElementById('row-mouse-abcurves-rate');
-            const catchupRow = document.getElementById('row-mouse-abcurves-catchup');
             const ffLeadRow = document.getElementById('row-mouse-feedforward-lead');
             const coastRow = document.getElementById('row-mouse-target-coast');
             const settleRow = document.getElementById('row-mouse-bezier-settle');
             const smoothRow = document.getElementById('row-mouse-bezier-smooth');
-            const backend = document.getElementById('sel-mouse-motion-backend').value;
             document.getElementById('sel-mouse-motion-backend').disabled = !enabled;
             document.getElementById('inp-mouse-motion-speed').disabled = !enabled;
-            const rateVisible = enabled && backend === 'abcurves';
-            document.getElementById('inp-mouse-abcurves-rate').disabled = !rateVisible;
-            document.getElementById('inp-mouse-abcurves-catchup').disabled = !rateVisible;
-            rateRow.style.display = rateVisible ? '' : 'none';
-            catchupRow.style.display = rateVisible ? '' : 'none';
-            // 前馈与外推作用于阻尼与贝塞尔两个后端（abcurves 不消费目标速度）。
-            const ffVisible = enabled && (backend === 'damped' || backend === 'bezier');
+            const ffVisible = enabled;
             document.getElementById('chk-mouse-feedforward').disabled = !ffVisible;
             document.getElementById('inp-mouse-feedforward-lead').disabled = !ffVisible;
             document.getElementById('inp-mouse-target-coast').disabled = !ffVisible;
             ffLeadRow.style.display = ffVisible ? '' : 'none';
             coastRow.style.display = ffVisible ? '' : 'none';
-            // 贴脸死区只属于贝塞尔后端。
-            const settleVisible = enabled && backend === 'bezier';
+            const settleVisible = enabled;
             document.getElementById('inp-mouse-bezier-settle').disabled = !settleVisible;
             settleRow.style.display = settleVisible ? '' : 'none';
             document.getElementById('inp-mouse-bezier-smooth').disabled = !settleVisible;
@@ -2213,13 +2179,13 @@ HTML_PAGE = """<!DOCTYPE html>
         function updateMouseBackendStatus(runtime) {
             const elem = document.getElementById('mouse-backend-status');
             if (!elem) return;
-            const labels = { damped: '阻尼', abcurves: 'ABCurves', bezier: 'HumanCursor 贝塞尔' };
+            const labels = { bezier: 'HumanCursor 贝塞尔' };
             if (!runtime) {
                 elem.style.color = 'var(--text-secondary)';
                 elem.textContent = '等待轨迹运行状态';
             } else if (runtime.error) {
                 elem.style.color = '#f87171';
-                elem.textContent = `实验模式失败，已回退阻尼：${runtime.error}`;
+                elem.textContent = `轨迹后端异常：${runtime.error}`;
             } else {
                 elem.style.color = 'var(--text-secondary)';
                 const hz = runtime.output_hz ? `；节拍 ${runtime.output_hz} Hz` : '';
@@ -2240,8 +2206,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 updateBoxControls();
                 document.getElementById('chk-mouse-control').checked = !!data.mouse_control_enabled;
                 document.getElementById('chk-mouse-humanized').checked = (data.mouse_humanized_enabled !== false);
-                const motionBackend = ['damped', 'abcurves', 'bezier'].includes(data.mouse_motion_backend) ? data.mouse_motion_backend : 'damped';
-                document.getElementById('sel-mouse-motion-backend').value = motionBackend;
+                document.getElementById('sel-mouse-motion-backend').value = 'bezier';
                 updateMouseBackendStatus(data.mouse_motion);
                 const motionSpeed = Number(data.mouse_motion_speed);
                 document.getElementById('inp-mouse-motion-speed').value = Number.isFinite(motionSpeed) ? Math.max(0.5, Math.min(2.0, motionSpeed)) : 1.0;
@@ -2287,12 +2252,6 @@ HTML_PAGE = """<!DOCTYPE html>
                 document.getElementById('inp-mouse-target-filter').value = Number.isFinite(filterMs) ? Math.max(0, Math.min(160, filterMs)) : 0;
                 updateTargetFilterLabel();
                 updateTargetCoastLabel();
-                const abcRate = Number(data.mouse_abcurves_time_rate);
-                document.getElementById('inp-mouse-abcurves-rate').value = Number.isFinite(abcRate) ? Math.max(0.5, Math.min(8.0, abcRate)) : 2.5;
-                updateABCurvesRateLabel();
-                const abcCatchup = Number(data.mouse_abcurves_catchup_gain);
-                document.getElementById('inp-mouse-abcurves-catchup').value = Number.isFinite(abcCatchup) ? Math.max(0, Math.min(20, abcCatchup)) : 5;
-                updateABCurvesCatchupLabel();
                 updateMouseMotionControls();
                 document.getElementById('inp-mouse-hotkey').value = data.mouse_interrupt_hotkey || 'F7';
                 document.getElementById('chk-replay-record').checked = (data.replay_record_enabled !== false);
@@ -2328,8 +2287,6 @@ HTML_PAGE = """<!DOCTYPE html>
                 mouse_bezier_profile: String(document.getElementById('inp-mouse-bezier-profile').value || '').trim(),
                 mouse_target_coast_ms: Math.max(0, Math.min(200, Number(document.getElementById('inp-mouse-target-coast').value) || 0)),
                 mouse_target_filter_ms: Math.max(0, Math.min(160, Number(document.getElementById('inp-mouse-target-filter').value) || 0)),
-                mouse_abcurves_time_rate: Math.max(0.5, Math.min(8.0, Number(document.getElementById('inp-mouse-abcurves-rate').value) || 2.5)),
-                mouse_abcurves_catchup_gain: Math.max(0, Math.min(20, Number(document.getElementById('inp-mouse-abcurves-catchup').value) || 0)),
                 replay_record_enabled: document.getElementById('chk-replay-record').checked,
                 replay_hotkey: document.getElementById('inp-replay-hotkey').value.trim() || 'Alt+F10'
             };

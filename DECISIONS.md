@@ -2440,3 +2440,25 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   - **纯伺服标准基准（`L=100ms`, `--no-human`）**：`ramp` `RMSE 26.34→3.20 px / lag +119.7→+14.0 ms`；`sinusoid` `50.42→11.59 px / p90 70.04→19.93 / lag +132.3→+12.6 ms`；`circle` `44.31→4.00 px / p90 45.65→4.61 / lag +129.7→+1.4 ms / radial +8.27→+3.76 px`；`random` `48.83→16.62 px / p90 71.68→18.88 / lag +138.0→+11.8 ms`；`step` `overshoot=0.2%`；`gain_mismatch` 两阶段收敛 `[0.25, 0.20]s` & `[0.40, 0.22]s`、`Drift95 17.87→5.24 px`；`latency_mismatch` `est_lat=133.0 ms / radial +16.20→+6.16 px / Drift95 4.06→2.25 px`。
   - **三局实机目标流回放（`L=100ms`, `--no-human`）**：`140351_1` `RMSE 24.24→20.11 / lag 139.3→88.2 ms`；`140431_2` `16.02→13.30 / lag 116.4→64.8 ms`；`140512_3` `22.55→19.04 / max 92.45→75.67 / lag 130.9→83.1 ms`。
   - **测试**：双机与伺服核心 4 模块 **84/84 全绿**（含新增 3 项验收红线单测）；全量 400 项在系统 Python 下 **399/400 通过**（唯一失败为既有本地模式 `test_mouse_follower_safety` 的 `abcurves` 子用例，因系统 Python 无 `numba` 且搬迁后 `.venv` 待重建）。
+
+
+---
+
+## D-064：移除 `abcurves`/`damped` 本地模式 + 3,000 张 HTML 合成合流训练 v3 候选模型 + HTML WebGL2 自动化靶场
+- 日期：2026-12-10
+- 状态：生效（候选权重 `models/lie_yolo11n_temporal_v3.pt` 已产出并完成双维盲测，是否替换默认 `lie_yolo11n_temporal.pt` 待用户确认）
+- 决定：
+  1. **清理冗余本地轨迹后端**：按用户指令移除 `abcurves` 与 `damped` 模式——删除 `ABCurvesMotion`、`_load_abcurves`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 与对应前端滑块/配置项，本地拟人统一使用 `bezier` 后端（关闭拟人仍走即时跟随；双机远程控鼠架构不变）。
+  2. **合流构建 v3 数据集并从头训得 v3 候选模型**：
+     - 修正 `tools/harvest_html_sim_dataset.py` 水波纹增强的实际 `dt` 对齐与 `TemporalAssembler` 实例复用，续采满 3,000 张 70 图形 × 5 挡位 HTML 合成样本（`L1:296 / L2:273 / L3:599 / L4:934 / L5:898`），与 `#0~#64` 真实视频 + `photo1` 合流至 `train/temporal_dataset_v3`（`train=5,858 / val=1,077`，严格排除 `#65~#73` 与 `cycle_00065.avi`）；
+     - 复用 `tools/train_temporal_yolo.py` 从 `weights/yolo11n.pt` 从头训练 45 轮（`hsv_h=0.0, hsv_s=0.0, cos_lr=True`），输出至独立文件 `models/lie_yolo11n_temporal_v3.pt`（5.49 MB，不覆盖现役 v2），验证集达成 **`P=98.7% / R=99.4% / mAP50=0.994 / mAP50-95=0.857`**。
+  3. **多权重盲测与 HTML 自动化靶场**：
+     - 升级 `tools/bench_temporal_vs_legacy.py` 支持 `--compare-weights` 并将默认盲测集更新为严格未见的 `#65~#73`（9 段真实视频）+ `cycle_00065.avi`；
+     - 新增 `tools/eval_html_sim_range.py`（复用 Headless Edge WebGL2 驱动，同帧流并排对比多个权重在 1~5 挡位全 70 图形与纯水波纹零目标上的 `TRACK% / hit@25 / hit@15 / err / FP%`）及 `tests/test_eval_html_sim_range.py`。
+- 原因：
+  - `abcurves` 与 `damped` 已长期不用且引入重依赖 `numba`/多分支维护成本；
+  - 真实录制视频未覆盖全部 70 种官方图形与 3/4/5 档强水波纹/小缩放，通过 `滑鼠001 (1).html` GPU 精确真值合流训练与靶场回归可系统补齐泛化短板。
+- 评测结论：
+  - **10 段真实盲测视频（`outputs/temporal_v3_blind_bench.json`）**：`v3` `TRACK=99.36%`（与 `v2` `99.35%` 持平微升，耗时均为 `13.4 ms / 74.5 FPS`），均值抖动 `2.03 px`（较 `v2` `1.50 px` 略升 `0.53 px`，仍大幅优于 `legacy` `3.46 px`）；
+  - **HTML 1~5 档全 70 图形靶场（`outputs/html_sim_range_v2_vs_v3.json`）**：`v3` 相比 `v2` 实现断层提升——`TRACK 96.07% → 99.93%`、`hit@25 86.93% → 99.57%`、`hit@15 75.14% → 97.29%`、`err_mean 9.74 → 3.41 px`（3 档水波纹 `hit@15` `58.57% → 98.93%`，5 档 `100.0% / err_p50=1.35 px`）；纯水波纹空盘低置信误报率两者相近（`38.79% vs 38.18%`）；
+  - **全量回归**：`python -m unittest discover -s tests` **397/397 全绿（33.6s）**。

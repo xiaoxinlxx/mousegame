@@ -46,6 +46,10 @@
 - 背景相位对齐 3 通道时序灰度图 + 单类 YOLO11n（D-056，opt-in）：新增 `tracker/temporal_assembler.py`、`tracker/temporal_yolo_tracker.py`、`tools/build_temporal_dataset.py`、`tools/train_temporal_yolo.py`、`tools/bench_temporal_vs_legacy.py` 与 5 项单测；训练产出本地权重 `models/lie_yolo11n_temporal.pt`（5.49 MB / 2.60M 参数，`mAP50=0.994`），网页选择该 `.pt` 或设 `MINIGAME_TRACKER=temporal-yolo11n` 自动启用，既有 `lie_yolo11s.pt` 与 `YoloMotionTracker` 零修改。
 - 带延迟视觉伺服基线评测（D-062，tracking-only）：新增 `tools/bench_visual_servo.py` 与 `tests/test_bench_visual_servo.py`（4 项），在确定性 1 ms 延迟植物 `DelayedCursorPlant` 上对 `RemoteOverrideController` 评测 `step` / `ramp` / `sinusoid` / `circle` / `random` / `gain_mismatch` / `latency_mismatch` 七项标准基准，并支持实机 `session_*.jsonl` 对齐屏幕时间轴评测与延迟回放，统一输出 `RMSE / p90 / max / phase_lag_ms / rmse_aligned_px / Smith drift / gain`。
 - 双机视觉伺服延迟补偿、分轴 RLS 增益自适应与鲁棒延迟适配优化（D-063，tracking-only）：改造 `tools/remote_override.py` 并同步默认参数至 `web_settings.json` / `tools/input_controller.py` / `tools/web_gui_server.py`：① 临界阻尼 α-β 目标滤波 + 方向一致性门控的 2-DOF 速度/二阶曲率前馈（`remote_feedforward_lead_s=0.078`, `remote_kp=9.0`, `remote_vel_tau_s=0.024`, `remote_target_smooth_s=0.022`, `remote_drift_corr_gain=0.32`），消除匀速与正弦/圆周滞后及幅值放大，同时保持阶跃 `overshoot=0.2%`；② X/Y 独立遗忘因子 RLS 增益估计（支持 `[0.35, 4.5]`、单调运动门控、阶跃方差唤醒 + `[t-L, t]` 在途管线重投影）；③ `[60, 160] ms` 有界慢速分轴去均值归一化互相关在线延迟估计（`≤50 ms/s` 变化率限幅 + 激励检查）与轻量鲁棒 Smith 漂移滤波。七项纯伺服基准与三局实机回放全部达标。
+- 清理本地 `abcurves` 与 `damped` 模式 + 时序模型 v3 候选训练与 HTML 自动化靶场（D-064）：
+  - 移除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 及相关 Web UI/配置键，本地拟人仅保留 `bezier` 后端（关闭拟人仍走即时跟随，双机远程控鼠不受影响）。
+  - 修复并跑通 `tools/harvest_html_sim_dataset.py`（补齐水波纹实际 `dt` 对齐与 `TemporalAssembler` 复用），从 `滑鼠001 (1).html` 采集 3,000 张覆盖全部 70 种官方图形 × 5 难度挡位（重点加权 3/4/5 档）的 3 通道时序样本，与现有 `#0~#64` 真实视频 + `photo1` 合流为 `train/temporal_dataset_v3`（`train=5,858 / val=1,077`，严格排除 `#65~#73` 与 `cycle_00065.avi`）。
+  - 从 `weights/yolo11n.pt` 训练 45 轮产出候选权重 `models/lie_yolo11n_temporal_v3.pt`（5.49 MB，未覆盖现役 v2），并升级 `tools/bench_temporal_vs_legacy.py` 支持多权重盲测，新增 `tools/eval_html_sim_range.py`（Headless WebGL2 1~5 挡位自动化靶场评测）及 `tests/test_eval_html_sim_range.py`。
 
 ## 验收标准
 ### 已明确

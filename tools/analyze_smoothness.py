@@ -258,7 +258,7 @@ def main() -> None:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("session", nargs="?", help="真实会话 JSONL")
     source.add_argument("--synthetic", choices=SCENES, help="改用合成场景")
-    parser.add_argument("--backend", default="bezier", choices=["bezier", "damped", "abcurves"])
+    parser.add_argument("--backend", default="bezier", choices=["bezier"])
     parser.add_argument("--speed", type=float, default=1.8, help="速度倍率（与实机滑块一致）")
     parser.add_argument("--lead-ms", type=float, default=20.0, help="前馈提前量（D-020 起代码默认 20）")
     parser.add_argument("--coast-ms", type=float, default=100.0)

@@ -3,7 +3,21 @@
 最后更新：2026-12-10
 
 ## 已完成
-### 本次：视觉伺服延迟补偿、分轴 RLS 增益自适应与有界在线延迟估计优化（D-063，2026-12-10）
+### 本次：移除 `abcurves` / `damped` 模式 + 3,000 张 HTML 合成合流训练 v3 候选模型 + HTML 自动化靶场评测（D-064，2026-12-10）
+- **移除 `abcurves` 与 `damped` 本地模式**：删除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 及相关 Web UI 控件与配置键；`tools/input_controller.py` / `tools/motion_backends.py` / `tools/web_gui_server.py` / `tools/compare_motion_modes.py` 精简为仅保留 `bezier` 拟人后端（关闭拟人仍走即时跟随，双机远程模式完全不受影响）。
+- **HTML 合成样本采集与 v3 合流数据集**：修正 `tools/harvest_html_sim_dataset.py` 水波纹实际 `dt` 对齐与 `TemporalAssembler` 复用，从 `滑鼠001 (1).html` 续采补齐至 3,000 张（覆盖全部 70 种官方图形 × 5 挡位，挡位分布 `L1:296 / L2:273 / L3:599 / L4:934 / L5:898`，`skip_reg=0`），与 `#0~#64` 真实视频 + `photo1` 合流为 `train/temporal_dataset_v3`（**`train=5,858 / val=1,077`**，严格排除 `#65~#73` 9 段盲测视频与 `cycle_00065.avi`）。
+- **v3 候选模型训练（从头训练 45 轮，不覆盖现役 v2）**：以 `weights/yolo11n.pt` 为起点（`hsv_h=0.0, hsv_s=0.0, cos_lr=True`）在 RTX 2060 训得 `models/lie_yolo11n_temporal_v3.pt`（5.49 MB），1,077 张混合验证集达成 **`P=98.7% / R=99.4% / mAP50=0.994 / mAP50-95=0.857`**。
+- **10 段完全未见真实视频盲测（`#65~#73` + `cycle_00065.avi`，`outputs/temporal_v3_blind_bench.json`）**：
+  - `legacy`：`TRACK=92.34%`、`jitter=3.46 px`、`26.61 ms (37.6 FPS)`；
+  - `v2`（现役）：`TRACK=99.35%`、**`jitter=1.50 px`**、`13.39 ms (74.7 FPS)`；
+  - `v3`（候选）：**`TRACK=99.36%`**（难点 `21.52` 由 `95.9% → 96.8%`、`14.02` 由 `99.5% → 100.0%`）、`jitter=2.03 px`、`13.44 ms (74.4 FPS)`。
+- **新建 HTML 1~5 挡位自动化靶场（`tools/eval_html_sim_range.py` + `tests/test_eval_html_sim_range.py`，85 局：全 70 图形 + 15 局纯水波纹零目标，`outputs/html_sim_range_v2_vs_v3.json`）**：
+  - `v2` OVERALL：`TRACK=96.07%`、`hit@25=86.93%`、`hit@15=75.14%`、`err mean/p50/p90=9.74/5.60/24.15 px`、`FP=38.79%`；
+  - `v3` OVERALL：**`TRACK=99.93%`**、**`hit@25=99.57%`**（`+12.64 pp`）、**`hit@15=97.29%`**（`+22.15 pp`）、**`err mean/p50/p90=3.41/2.12/7.47 px`**（误差降 ~65%）、`FP=38.18%`；其中 3 档水波纹 `hit@15` 由 `58.57% → 98.93%`，5 档达成 `TRACK=100% / hit@15=100% / err_p50=1.35 px`。
+- **全量回归**：`python -m unittest discover -s tests` → **397/397 全绿（33.6s，零失败、零跳过）**。
+- **待确认**：由用户结合「真实盲测抖动 `1.50 vs 2.03 px`」与「70 图形 1~5 挡位命中率 `75.1% vs 97.3%`」权衡，决定是否将 `models/lie_yolo11n_temporal_v3.pt` 替换为默认 `models/lie_yolo11n_temporal.pt`。
+
+### 上轮：视觉伺服延迟补偿、分轴 RLS 增益自适应与有界在线延迟估计优化（D-063，2026-12-10）
 - **改动文件**：`tools/remote_override.py`（核心控制律与外环估计器），同步默认参数至 `web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py`；扩展 `tests/test_bench_visual_servo.py`（4→7 项，锁定全部验收红线）。
 - **核心改进（tracking-only）**：
   1. **2-DOF 延迟补偿**：`submit_target` 升级为临界阻尼 α-β 滤波（双实极点零谐振）+ 低通加速度估计 + 前馈方向一致性门控 `_ff_coherence`（阶跃 `rmag>45px` 清零防超调、急折返/急刹快速降权防甩飞）；内环以 `(p_aim, v_aim)` 对消 `(s+kp)` 零极点并补偿 α-β 速度相位滞后与二阶曲率（`lead=78ms, kp=9.0, vel_tau=24ms, target_smooth=22ms`）。

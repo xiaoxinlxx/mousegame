@@ -25,7 +25,7 @@ import random
 import threading
 import time
 
-from tools.motion_backends import ABCurvesMotion, BezierMotion
+from tools.motion_backends import BezierMotion
 from tools.motion_telemetry import MotionTelemetry
 from tools.pause_schedule import PauseSchedule
 
@@ -170,11 +170,8 @@ class SettingsManager:
         "mouse_control_enabled": False,
         "mouse_interrupt_hotkey": "F7",
         "mouse_humanized_enabled": True,
-        "mouse_motion_backend": "damped",
+        "mouse_motion_backend": "bezier",
         "mouse_motion_speed": 1.0,
-        "mouse_abcurves_pixels_per_count": 4.0,
-        "mouse_abcurves_time_rate": 2.5,
-        "mouse_abcurves_catchup_gain": 5.0,
         "mouse_feedforward_enabled": True,
         "mouse_feedforward_lead_ms": 20.0,
         "mouse_error_tier_enabled": False,
@@ -297,177 +294,6 @@ class SettingsManager:
             return self.settings.get(key, default)
 
 
-class HumanizedMotion:
-    """带连续速度的二维平滑追踪器；不依赖 Win32，便于独立验证。
-
-    阶段 C/D：目标速度前馈 + 误差分段增益。
-    - 前馈：`aim = target + v_target × lead_s`，抵消指数趋近在匀速段的稳态滞后
-      （v/k）。目标静止时速度估计衰减为 0，前馈项消失，终点精度不受影响。
-    - 分段增益：>32px 全速逼近、8–32px 线性收敛、<8px 微修正，抑制末端抖动。
-    - 首次锁定/大改向且目标在动时，用目标速度的 70% 作为初速，减少起步慢半拍。
-    """
-
-    # 实验值，待实机标定（见 STATUS 待确认项）
-    FEEDFORWARD_MAX_LEAD_PX = 60.0
-    FEEDFORWARD_LEAD_DISTANCE_RATIO = 0.9  # 前馈位移不超过剩余距离的该比例，避免过冲
-    STATIC_DECAY_S = 0.06          # 目标不再变化后速度估计的衰减时间常数
-    STARTUP_SEED_RATIO = 0.7       # 首次锁定时的初速匹配比例
-    TIER_FULL_PX = 32.0
-    TIER_MICRO_PX = 8.0
-    TIER_MICRO_GAIN = 0.55
-    # 前馈速度死区：低速/小幅抖动不放大（cycle_00065 这类小目标素材的噪声抑制）。
-    FEEDFORWARD_SPEED_FLOOR = 60.0    # 低于该目标速度不施加前馈
-    FEEDFORWARD_SPEED_FULL = 140.0    # 达到该目标速度后前馈全量生效
-
-    def __init__(self, start: tuple[float, float], rng: random.Random | None = None) -> None:
-        self.x, self.y = float(start[0]), float(start[1])
-        self.vx = 0.0
-        self.vy = 0.0
-        self.target: tuple[float, float] | None = None
-        self.rng = rng or random.Random()
-        self.arc_distance = 0.0
-        self.arc_strength = 0.0
-        self.arc_normal = (0.0, 0.0)
-        self.response_scale = 1.0
-        # 前馈与分段增益状态
-        self.target_vx = 0.0
-        self.target_vy = 0.0
-        self.feedforward_enabled = True
-        self.error_tier_enabled = False
-        self.lead_s = 0.060
-        self._clock = 0.0
-        self._target_changed_clock = 0.0
-
-    def configure_feedforward(self, enabled: bool, lead_s: float, error_tier: bool = True) -> None:
-        self.feedforward_enabled = bool(enabled)
-        self.lead_s = max(0.0, min(float(lead_s), 0.20))
-        self.error_tier_enabled = bool(error_tier)
-
-    def set_target_velocity(self, vx: float, vy: float) -> None:
-        """由 MouseFollower 提交的目标屏幕速度（px/s）。"""
-        try:
-            vx, vy = float(vx), float(vy)
-        except (TypeError, ValueError):
-            return
-        if not (math.isfinite(vx) and math.isfinite(vy)):
-            return
-        self.target_vx, self.target_vy = vx, vy
-
-    @property
-    def position(self) -> tuple[float, float]:
-        return self.x, self.y
-
-    @property
-    def speed(self) -> float:
-        return math.hypot(self.vx, self.vy)
-
-    def set_target(self, target: tuple[float, float]) -> None:
-        tx, ty = float(target[0]), float(target[1])
-        if not math.isfinite(tx) or not math.isfinite(ty):
-            raise ValueError("鼠标目标坐标必须是有限数值")
-        previous = self.target
-        self.target = (tx, ty)
-        if previous != self.target:
-            self._target_changed_clock = self._clock
-        target_shift = math.hypot(tx - previous[0], ty - previous[1]) if previous else math.inf
-        dx, dy = tx - self.x, ty - self.y
-        distance = math.hypot(dx, dy)
-
-        # 起步前馈：首次锁定/大幅改向且目标在动时，匹配一部分目标速度，避免从零加速。
-        if self.feedforward_enabled and distance >= 12.0:
-            v_mag = math.hypot(self.target_vx, self.target_vy)
-            large_change = previous is None or target_shift >= 18.0
-            if large_change and v_mag > 40.0 and math.hypot(self.vx, self.vy) < 0.4 * v_mag:
-                seed = min(v_mag, 1200.0) * self.STARTUP_SEED_RATIO / v_mag
-                self.vx, self.vy = self.target_vx * seed, self.target_vy * seed
-
-        # 大幅改向时生成一段很浅的弧线；小目标更新保留当前运动状态，避免每帧重新加速。
-        if previous is None or target_shift >= 18.0 or distance > self.arc_distance * 1.5:
-            self.arc_distance = max(distance, 1.0)
-            if distance >= 12.0:
-                self.arc_normal = (-dy / distance, dx / distance)
-                amplitude = min(12.0, distance * self.rng.uniform(0.012, 0.04))
-                self.arc_strength = amplitude * self.rng.choice((-1.0, 1.0))
-            else:
-                self.arc_normal = (0.0, 0.0)
-                self.arc_strength = 0.0
-            self.response_scale = self.rng.uniform(0.94, 1.06)
-
-    def step(self, dt: float, speed_scale: float = 1.0) -> bool:
-        """推进一个时间步；到达真实目标后吸附到整数事件可表达的精确位置。"""
-        if self.target is None:
-            return True
-        dt = max(0.0005, min(float(dt), 0.05))
-        speed_scale = max(0.5, min(float(speed_scale), 2.0))
-        self._clock += dt
-        # 目标不再变化后速度估计指数衰减，前馈项随之消失，保证静止目标的终点精度。
-        if (self._clock - self._target_changed_clock) > 0.05:
-            decay_v = math.exp(-dt / self.STATIC_DECAY_S)
-            self.target_vx *= decay_v
-            self.target_vy *= decay_v
-        if math.hypot(self.target_vx, self.target_vy) < 1.0:
-            self.target_vx = self.target_vy = 0.0
-        tx, ty = self.target
-        dx, dy = tx - self.x, ty - self.y
-        distance = math.hypot(dx, dy)
-        if distance <= 0.75 and self.speed <= 120.0:
-            self.x, self.y = tx, ty
-            self.vx = self.vy = 0.0
-            return True
-
-        # 弧线只影响中间过程，并随剩余距离消失，终点不会被随机偏移污染。
-        progress = max(0.0, min(1.0, 1.0 - distance / max(self.arc_distance, 1.0)))
-        arc = self.arc_strength * math.sin(math.pi * progress) * min(1.0, distance / 8.0)
-
-        # 速度前馈：沿目标运动方向提前 lead，抵消匀速段的稳态滞后；上限防止过冲。
-        lead_x = lead_y = 0.0
-        if self.feedforward_enabled and distance > 0.5:
-            v_mag = math.hypot(self.target_vx, self.target_vy)
-            if v_mag > self.FEEDFORWARD_SPEED_FLOOR:
-                ramp = min(1.0, (v_mag - self.FEEDFORWARD_SPEED_FLOOR)
-                           / (self.FEEDFORWARD_SPEED_FULL - self.FEEDFORWARD_SPEED_FLOOR))
-                lead_x = self.target_vx * self.lead_s * ramp
-                lead_y = self.target_vy * self.lead_s * ramp
-                lead_mag = math.hypot(lead_x, lead_y)
-                cap = min(self.FEEDFORWARD_MAX_LEAD_PX, distance * self.FEEDFORWARD_LEAD_DISTANCE_RATIO)
-                if lead_mag > 1e-9:
-                    scale = max(0.0, cap) / lead_mag
-                    if scale < 1.0:
-                        lead_x *= scale
-                        lead_y *= scale
-
-        aim_x = tx + lead_x + self.arc_normal[0] * arc
-        aim_y = ty + lead_y + self.arc_normal[1] * arc
-
-        # 临界阻尼弹簧的解析解：目标改变时保留速度，且固定目标下不会过冲。
-        # 误差分段增益：远距离全速、中距离渐进、贴近时降增益抑制微抖动。
-        tier = 1.0
-        if self.error_tier_enabled:
-            if distance >= self.TIER_FULL_PX:
-                tier = 1.0
-            elif distance >= self.TIER_MICRO_PX:
-                span = self.TIER_FULL_PX - self.TIER_MICRO_PX
-                tier = 0.75 + 0.25 * (distance - self.TIER_MICRO_PX) / span
-            else:
-                tier = self.TIER_MICRO_GAIN + (0.75 - self.TIER_MICRO_GAIN) * max(0.0, distance) / self.TIER_MICRO_PX
-        omega = (18.0 + 4.0 * math.log2(1.0 + distance / 80.0)) * self.response_scale * speed_scale * tier
-        omega = max(16.0 * tier, min(40.0, omega))
-        offset_x, offset_y = self.x - aim_x, self.y - aim_y
-        coeff_x, coeff_y = self.vx + omega * offset_x, self.vy + omega * offset_y
-        decay = math.exp(-omega * dt)
-        self.x = aim_x + (offset_x + coeff_x * dt) * decay
-        self.y = aim_y + (offset_y + coeff_y * dt) * decay
-        self.vx = (self.vx - omega * coeff_x * dt) * decay
-        self.vy = (self.vy - omega * coeff_y * dt) * decay
-
-        remaining = math.hypot(tx - self.x, ty - self.y)
-        if remaining <= 0.75 and self.speed <= 120.0:
-            self.x, self.y = tx, ty
-            self.vx = self.vy = 0.0
-            return True
-        return False
-
-
 class MouseFollower:
     """鼠标跟随执行器、拟人轨迹线程与紧急中断监听器。"""
 
@@ -506,9 +332,9 @@ class MouseFollower:
         self.pending_target: tuple[int, int] | None = None
         self.motion_rng = random.Random()
         self.last_worker_error_at = 0.0
-        self.last_selected_backend = "damped"
+        self.last_selected_backend = "bezier"
         self.failed_backend: str | None = None
-        self.active_motion_backend = "damped"
+        self.active_motion_backend = "bezier"
         self.last_motion_error: str | None = None
         self.motion_cache: dict[str, object] = {}
         # 画像 JSON 缓存：_create_motion 只在初始化/用户拖动时调用，但仍按
@@ -654,32 +480,13 @@ class MouseFollower:
                 self.condition.wait(timeout=remain)
 
     def _motion_backend(self) -> str:
-        selected = str(self.settings_manager.get("mouse_motion_backend", "damped")).strip().lower()
-        if selected not in {"damped", "abcurves", "bezier"}:
-            selected = "damped"
+        # 仅保留贝塞尔拟人后端（已移除 damped 与 abcurves）
+        selected = "bezier"
         if selected != self.last_selected_backend:
             self.last_selected_backend = selected
             self.failed_backend = None
             self.last_motion_error = None
-        return "damped" if selected == self.failed_backend else selected
-
-    def _abcurves_pixels_per_count(self) -> float:
-        try:
-            return max(0.25, min(float(self.settings_manager.get("mouse_abcurves_pixels_per_count", 4.0)), 32.0))
-        except (TypeError, ValueError):
-            return 4.0
-
-    def _abcurves_time_rate(self) -> float:
-        try:
-            return max(0.5, min(float(self.settings_manager.get("mouse_abcurves_time_rate", 2.5)), 8.0))
-        except (TypeError, ValueError):
-            return 2.5
-
-    def _abcurves_catchup_gain(self) -> float:
-        try:
-            return max(0.0, min(float(self.settings_manager.get("mouse_abcurves_catchup_gain", 5.0)), 20.0))
-        except (TypeError, ValueError):
-            return 5.0
+        return selected
 
     def _feedforward_settings(self) -> tuple[bool, float]:
         enabled = bool(self.settings_manager.get("mouse_feedforward_enabled", True))
@@ -751,21 +558,12 @@ class MouseFollower:
         self._profile_cache = (key, data)
         return data
 
-    def _make_terminal_motion(self, start: tuple[float, float]) -> "HumanizedMotion":
-        motion = HumanizedMotion(start, rng=self.motion_rng)
-        enabled, lead_s = self._feedforward_settings()
-        motion.configure_feedforward(enabled, lead_s, self._error_tier_enabled())
-        return motion
-
     def _motion_params(self) -> dict:
         """当前轨迹参数快照，随会话帧记录，便于离线按同参数复放。"""
         enabled, lead_s = self._feedforward_settings()
         return {
             "speed": self._motion_speed(),
             "humanized": bool(self.settings_manager.get("mouse_humanized_enabled", True)),
-            "abcurves_pixels_per_count": self._abcurves_pixels_per_count(),
-            "abcurves_time_rate": self._abcurves_time_rate(),
-            "abcurves_catchup_gain": self._abcurves_catchup_gain(),
             "feedforward": enabled,
             "feedforward_lead_ms": round(lead_s * 1000.0, 1),
             "error_tier": self._error_tier_enabled(),
@@ -793,41 +591,21 @@ class MouseFollower:
         }
 
     def _create_motion(self, backend: str, actual: tuple[float, float]):
-        if backend == "abcurves":
-            scale = self._abcurves_pixels_per_count()
-            time_rate = self._abcurves_time_rate()
-            catchup_gain = self._abcurves_catchup_gain()
-            cache_key = f"abcurves:{scale:.4f}:{time_rate:.4f}:{catchup_gain:.4f}"
-            cached = self.motion_cache.get(cache_key)
-            if cached is not None:
-                cached.rebase(actual)
-                return cached
-            motion = ABCurvesMotion(
-                actual,
-                terminal_factory=self._make_terminal_motion,
-                pixels_per_count=scale,
-                time_rate=time_rate,
-                catchup_gain=catchup_gain,
-            )
-            self.motion_cache[cache_key] = motion
-            return motion
-        if backend == "bezier":
-            motion = BezierMotion(actual, rng=self.motion_rng)
-            enabled, lead_s = self._feedforward_settings()
-            motion.configure_feedforward(enabled, lead_s, self._error_tier_enabled())
-            # 贴脸死区可现场标定（0 = 关闭，退回逐帧微修正）。
-            motion.SETTLE_PX = self._bezier_settle_px()
-            # 目标点平滑可现场标定（0 = 关闭，退回 D-021 的原始检测点）。
-            motion.TARGET_SMOOTH_S = self._bezier_target_smooth_s()
-            # 贴近静默可现场标定（保持带 0 = 关闭，退回逐 tick 修正）。
-            hold_enter, hold_exit, hold_max_speed = self._bezier_hold()
-            motion.HOLD_ENTER_PX = hold_enter
-            motion.HOLD_EXIT_PX = hold_exit
-            motion.HOLD_MAX_TARGET_SPEED = hold_max_speed
-            # 阶段 I：真人画像（时长/弧偏/时间曲线）。None 时行为与未挂载完全一致。
-            motion.apply_profile(self._bezier_profile())
-            return motion
-        return self._make_terminal_motion(actual)
+        motion = BezierMotion(actual, rng=self.motion_rng)
+        enabled, lead_s = self._feedforward_settings()
+        motion.configure_feedforward(enabled, lead_s, self._error_tier_enabled())
+        # 贴脸死区可现场标定（0 = 关闭，退回逐帧微修正）。
+        motion.SETTLE_PX = self._bezier_settle_px()
+        # 目标点平滑可现场标定（0 = 关闭，退回 D-021 的原始检测点）。
+        motion.TARGET_SMOOTH_S = self._bezier_target_smooth_s()
+        # 贴近静默可现场标定（保持带 0 = 关闭，退回逐 tick 修正）。
+        hold_enter, hold_exit, hold_max_speed = self._bezier_hold()
+        motion.HOLD_ENTER_PX = hold_enter
+        motion.HOLD_EXIT_PX = hold_exit
+        motion.HOLD_MAX_TARGET_SPEED = hold_max_speed
+        # 阶段 I：真人画像（时长/弧偏/时间曲线）。None 时行为与未挂载完全一致。
+        motion.apply_profile(self._bezier_profile())
+        return motion
 
     def get_latency_status(self) -> dict:
         """近期 capture→result / submit→cursor 延迟分布（阶段 B 口径）。"""
@@ -839,7 +617,7 @@ class MouseFollower:
             pause_count = int(getattr(pause, "count", 0) or 0)
             pause_seconds = float(getattr(pause, "total_s", 0.0) or 0.0)
             return {
-                "selected": str(self.settings_manager.get("mouse_motion_backend", "damped")),
+                "selected": "bezier",
                 "active": self.active_motion_backend,
                 "error": self.last_motion_error,
                 # D-035：实机 A/B 看「停了多少次、共多少秒」，避免只靠手感判断。
@@ -852,9 +630,8 @@ class MouseFollower:
     def _record_motion_failure(self, backend: str, exc: Exception) -> None:
         with self.lock:
             self.last_motion_error = f"{backend}: {type(exc).__name__}: {exc}"
-            if backend != "damped":
-                self.failed_backend = backend
-            self.active_motion_backend = "damped" if backend != "damped" else "error"
+            self.failed_backend = backend
+            self.active_motion_backend = "error"
 
     def check_interrupt(self) -> bool:
         """热键每次完整按下切换暂停/恢复；持续按住不会反复切换。"""
@@ -1108,13 +885,11 @@ class MouseFollower:
                 self._record_motion_failure(backend, exc)
                 now_wall = time.time()
                 if now_wall - self.last_worker_error_at >= 1.0:
-                    print(f"[MouseFollower] 轨迹后端 {backend} 执行失败，将回退阻尼模式: {exc}")
+                    print(f"[MouseFollower] 轨迹后端 {backend} 执行失败: {exc}")
                     self.last_worker_error_at = now_wall
                 with self.condition:
                     self.pending_target = None
                     self.last_target_screen = None
-                if backend == "abcurves":
-                    self.motion_cache.clear()
                 motion = None
                 last_sent = None
                 last_tick = None

@@ -23,8 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.input_controller import HumanizedMotion
-from tools.motion_backends import ABCurvesMotion, BezierMotion
+from tools.motion_backends import BezierMotion
 from tools.analyze_session_latency import follow_metrics, speed_bucket, load_session
 from tools.synthetic_scenes import make_scene, SCENES
 
@@ -35,7 +34,6 @@ STEP_PX = 12.0          # 相邻帧目标位移超过该值视为一次“跳变
 SETTLE_PX = 5.0         # 误差低于该值视为到达
 SETTLE_HOLD_S = 0.15    # 到达后需保持该时长才判定收敛
 APPROACH_MIN_PX = 20.0  # 段首初始误差超过该值才记为一次“接近事件”
-ABCURVES_PIXELS_PER_COUNT = 4.0  # 与 web_settings 默认值一致（实验值，待实测标定）
 
 
 # ---------------------------------------------------------------- 轨迹重放
@@ -100,28 +98,13 @@ def load_motion_session_timeline(session_path: Path) -> tuple[list[float], list[
 
 def _make_motion(backend: str, start: tuple[float, float], rng: random.Random, abc_cache: dict,
                  profile: dict | None = None, arc_resample_s: float | None = None):
-    """镜像 MouseFollower._create_motion：abcurves 走缓存 + rebase，其余新建。"""
-    if backend == "abcurves":
-        cached = abc_cache.get("motion")
-        if cached is not None:
-            cached.rebase(start)
-            return cached
-        motion = ABCurvesMotion(
-            start,
-            terminal_factory=lambda p: HumanizedMotion(p, rng=rng),
-            pixels_per_count=ABCURVES_PIXELS_PER_COUNT,
-            seed=SEED,
-        )
-        abc_cache["motion"] = motion
-        return motion
-    if backend == "bezier":
-        motion = BezierMotion(start, rng=rng)
-        if arc_resample_s is not None:
-            motion.ARC_RESAMPLE_S = float(arc_resample_s)
-        if profile is not None:
-            motion.apply_profile(profile)
-        return motion
-    return HumanizedMotion(start, rng=rng)
+    """镜像 MouseFollower._create_motion（当前仅保留 bezier 后端）。"""
+    motion = BezierMotion(start, rng=rng)
+    if arc_resample_s is not None:
+        motion.ARC_RESAMPLE_S = float(arc_resample_s)
+    if profile is not None:
+        motion.apply_profile(profile)
+    return motion
 
 
 def replay_backend(backend: str, times: list[float], targets: list[tuple[float, float] | None],
@@ -614,26 +597,27 @@ def build_report(results: dict, report_path: Path) -> None:
     charts = []
     for axis_name, target_pts in (("X", tx), ("Y", ty)):
         series = [("目标", _downsample(target_pts), _COLORS["target"], 1.6)]
-        for b in ("damped", "bezier", "abcurves"):
+        for b in results["cursor"]:
             pts = [(t, c[0 if axis_name == "X" else 1]) for t, c in zip(ticks_t, results["cursor"][b]) if c is not None]
-            series.append((b, _downsample(pts), _COLORS[b], 1.1))
+            series.append((b, _downsample(pts), _COLORS.get(b, "#16a34a"), 1.1))
         charts.append(_render_line_chart(
-            _chart(w, h, f"坐标轴 {axis_name}(t)：目标 vs 三种模式", "时间 (s)", f"{axis_name} (px)"), series))
+            _chart(w, h, f"坐标轴 {axis_name}(t)：目标 vs 轨迹", "时间 (s)", f"{axis_name} (px)"), series))
 
     err_series = []
-    for b in ("damped", "bezier", "abcurves"):
+    for b in results["cursor"]:
         pts = [(t, _dist(c, g)) for t, c, g in zip(ticks_t, results["cursor"][b], results["target"]) if c is not None and g is not None]
-        err_series.append((b, _downsample(pts), _COLORS[b], 1.1))
+        err_series.append((b, _downsample(pts), _COLORS.get(b, "#16a34a"), 1.1))
     charts.append(_render_line_chart(
         _chart(w, h, "跟踪误差(t)：光标到当前目标的距离", "时间 (s)", "误差 (px)"), err_series))
 
     xy_series = [("目标", _downsample([g for _, g in target_series], 900), _COLORS["target"], 1.6)]
-    for b in ("damped", "bezier", "abcurves"):
+    for b in results["cursor"]:
         pts = [c for c in results["cursor"][b] if c is not None]
-        xy_series.append((b, _downsample(pts, 900), _COLORS[b], 1.0))
-    charts.append(_render_xy_chart(w, 460, "平面轨迹：目标路径 vs 三种模式光标路径", xy_series))
+        xy_series.append((b, _downsample(pts, 900), _COLORS.get(b, "#16a34a"), 1.0))
+    charts.append(_render_xy_chart(w, 460, "平面轨迹：目标路径 vs 光标路径", xy_series))
 
-    name_map = {"damped": "阻尼跟随（默认）", "bezier": "HumanCursor 贝塞尔", "abcurves": "ABCurves Continuous"}
+    backends = list(results["cursor"].keys())
+    name_map = {"bezier": "HumanCursor 贝塞尔"}
     dims = f'{info["width"]}×{info["height"]}' if info.get("width") else "实机会话/合成轨迹"
     rows = []
     row_specs = [
@@ -660,10 +644,10 @@ def build_report(results: dict, report_path: Path) -> None:
         ("平均绝对加速度 (px/s²)", "mean_abs_accel_px_s2", "{:.0f}"),
         ("高速变向次数 (>50px/s 反向)", "reversals_over_50px_s", "{:.0f}"),
     ]
-    head = "".join(f"<th>{name_map[b]}</th>" for b in ("damped", "bezier", "abcurves"))
+    head = "".join(f"<th>{name_map.get(b, b)}</th>" for b in backends)
     for label, key, fmt in row_specs:
         cells = []
-        for b in ("damped", "bezier", "abcurves"):
+        for b in backends:
             v = metrics[b].get(key)
             cells.append(f"<td>{fmt.format(v) if v is not None else '—'}</td>")
         rows.append(f"<tr><td>{label}</td>{''.join(cells)}</tr>")
@@ -684,7 +668,7 @@ def build_report(results: dict, report_path: Path) -> None:
     follow_rows = []
     for key, label in bucket_labels:
         cells = []
-        for b in ("damped", "bezier", "abcurves"):
+        for b in backends:
             fe = metrics[b].get("follow_error_px") or {}
             stats = fe.get("overall") if key == "overall" else (fe.get("by_target_speed") or {}).get(key)
             if not stats or not stats.get("n"):
@@ -696,20 +680,20 @@ def build_report(results: dict, report_path: Path) -> None:
         base = um_baseline[key]
         cells.append(f"<td>{base[0]} / {base[1]} / {base[2]}%</td>")
         follow_rows.append(f"<tr><td>{label}</td>{''.join(cells)}</tr>")
-    follow_head = "".join(f"<th>{name_map[b]}</th>" for b in ("damped", "bezier", "abcurves"))
+    follow_head = "".join(f"<th>{name_map.get(b, b)}</th>" for b in backends)
 
     step_rows = []
-    for b in ("damped", "bezier", "abcurves"):
+    for b in backends:
         for rec in metrics[b].get("approach_records", []):
             step_rows.append(
-                f"<tr><td>{name_map[b]}</td><td>接近</td><td>{rec['t_s']:.3f}</td>"
+                f"<tr><td>{name_map.get(b, b)}</td><td>接近</td><td>{rec['t_s']:.3f}</td>"
                 f"<td>{rec['initial_err_px']:.0f}</td><td>{rec['run_len']}</td>"
                 f"<td>{_fmt_opt(rec['response_63_s'], '{:.3f}', '未达')}</td>"
                 f"<td>{_fmt_opt(rec['settle_s'], '{:.3f}', '未收敛')}</td>"
                 f"<td>{rec['rebound_max_px']:.1f}</td></tr>")
         for rec in metrics[b].get("step_records", [])[:40]:
             step_rows.append(
-                f"<tr><td>{name_map[b]}</td><td>跳变</td><td>{rec['t_s']:.3f}</td>"
+                f"<tr><td>{name_map.get(b, b)}</td><td>跳变</td><td>{rec['t_s']:.3f}</td>"
                 f"<td>{rec['jump_px']:.0f}</td><td>—</td>"
                 f"<td>{_fmt_opt(rec['response_63_s'], '{:.3f}', '未达')}</td>"
                 f"<td>{_fmt_opt(rec['settle_s'], '{:.3f}', '未收敛')}</td>"
@@ -733,7 +717,7 @@ svg {{ border: 1px solid #e5e7eb; margin: 8px 0; max-width: 100%; }}
 <body>
 <h1>三种鼠标轨迹测试模式对比：{info["video"]}</h1>
 <p class="note">素材 {dims} @ {info["fps"]:.2f} fps，共 {info["total_frames"]} 帧（{info["duration_s"]} s），识别激活 {info["active_frames"]} 帧。
-模拟条件：{TICK_HZ:.0f} Hz 固定步长、速度 {results.get("speed", 1.0)}×、随机种子 {SEED}、ABCurves {ABCURVES_PIXELS_PER_COUNT:.1f} px/计数（实验初值，待实测标定）。
+模拟条件：{TICK_HZ:.0f} Hz 固定步长、速度 {results.get("speed", 1.0)}×、随机种子 {SEED}。
 {info.get("description", "")}
 本报告为离线轨迹仿真，未移动真实鼠标；三种模式接收完全相同的识别目标序列，因此差异仅来自轨迹后端。
 起始光标固定位于首个目标的右下方 260/150 px（人为制造“进入”工况），因此开头约 4 帧会拉高 0–50 px/s 段的均值。</p>
@@ -793,7 +777,7 @@ def main() -> None:
     results: dict = {"info": info, "ticks_t": [], "target": targets, "cursor": {}, "metrics": [], "speed": args.speed,
                      "feedforward": not args.disable_feedforward, "lead_ms": args.feedforward_lead_ms,
                      "coast_ms": args.coast_ms}
-    for backend in ("damped", "bezier", "abcurves"):
+    for backend in ("bezier",):
         ticks_t, ticks_cursor, ticks_target = replay_backend(
             backend, times, targets, start, args.speed,
             feedforward=not args.disable_feedforward,

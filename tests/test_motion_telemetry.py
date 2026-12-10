@@ -36,8 +36,8 @@ class MotionTelemetryTest(unittest.TestCase):
         tel = MotionTelemetry(enabled=True)
         tel.begin_frame(100.0)
         tel.mark_infer_done(100.012)
-        tel.mark_target_submitted((500, 300), "damped", {"speed": 1.5}, ts=100.015)
-        tel.note_cursor_write((498, 301), "damped", ts=100.020)
+        tel.mark_target_submitted((500, 300), "bezier", {"speed": 1.5}, ts=100.015)
+        tel.note_cursor_write((498, 301), "bezier", ts=100.020)
         rec = tel.close_frame()
 
         self.assertEqual(rec["infer_ms"], 12.0)
@@ -102,8 +102,8 @@ class MotionTelemetryTest(unittest.TestCase):
         tel = MotionTelemetry(enabled=False)
         tel.begin_frame(1.0)
         tel.mark_infer_done(1.1)
-        tel.mark_target_submitted((1, 2), "damped", ts=1.2)
-        tel.note_cursor_write((1, 2), "damped", ts=1.3)
+        tel.mark_target_submitted((1, 2), "bezier", ts=1.2)
+        tel.note_cursor_write((1, 2), "bezier", ts=1.3)
         self.assertIsNone(tel.close_frame())
         self.assertEqual(tel.recent_summary()["frames_recorded"], 0)
 
