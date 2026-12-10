@@ -47,7 +47,10 @@ class LocalModelSelection:
     def prepare(self,path):
         path=Path(path).expanduser().resolve(strict=True)
         if not path.is_file() or path.suffix.lower()!='.pt':raise ValueError('请选择存在的 .pt 模型文件。')
-        detector=YoloShapeDetector(replace(self.config,weights=str(path)))
+        cfg = replace(self.config, weights=str(path))
+        if cfg.imgsz == 0 and 'temporal' in path.name.lower():
+            cfg = replace(cfg, imgsz=640)
+        detector=YoloShapeDetector(cfg)
         try:
             if getattr(detector.model,'task',None)!='detect':raise ValueError('该 PT 不是 YOLO 目标检测模型。')
             detector.detect(np.zeros((96,96,3),np.uint8))

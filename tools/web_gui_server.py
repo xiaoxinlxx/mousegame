@@ -12,8 +12,10 @@ Web GUI 后端服务器
 """
 
 import os
+import re
 import sys
 import json
+import random
 import time
 import datetime
 import threading
@@ -27,7 +29,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tracker.window_capture import ThreadedWindowCapture, WindowInfo, list_windows
-from tracker.shared_frame_source import open_frame_source
+from tracker.shared_frame_source import get_last_open_error, open_frame_source
 from tracker.state_machine import LieDetectorStateMachine, DetectorState, StateMachineResult
 from tools.preview_hud import draw_hud, draw_minimized_placeholder
 from tools.input_controller import SettingsManager, MouseFollower, simulate_hotkey, ensure_default_desktop
@@ -39,6 +41,8 @@ from tools.yolo_preview import candidate_snapshot, draw_yolo_candidates
 from tools.local_model import LocalModelSelection, MissingModelDetector
 from tools.identity_model import IdentityModelSelection, MissingIdentityModel
 from tracker.yolo_motion_tracker import YoloMotionTracker
+from tracker.temporal_yolo_tracker import TemporalYoloTracker, is_temporal_detector
+from tracker.result_dialog_detector import ResultDialogDetector
 
 APP_VERSION = "yolo-identity-v2-cpu3-startup-v2.7 / web-cpu2 / private-paths-v1"
 BUILD_TIME = "2026-10-22 (Asia/Shanghai)"
@@ -374,6 +378,16 @@ class GlobalWebEngine:
         self.remote_error = None
         self._remote_session_active = False
         self._remote_last_click_pos = None
+        # 测谎结束结算弹窗识别与拟人按 ESC 关闭状态机（纯非阻塞）
+        self.result_dialog_detector = ResultDialogDetector()
+        self._result_wait_until = 0.0
+        self._result_esc_due = 0.0
+        self._result_esc_sent = 0
+        self._result_hit_streak = 0
+        self._result_miss_streak = 0
+        self._result_last_check = 0.0
+        self._result_last_kind = ""
+        self._result_rng = random.Random()
         self.running = True
         self.target_fps = float(target_fps)
         self.frame_interval = 1.0 / self.target_fps if self.target_fps > 0 else 0.0
@@ -427,6 +441,13 @@ class GlobalWebEngine:
     def _make_state_machine(self, detector=None, identity_model=None):
         detector = detector if detector is not None else self.model_selection.detector or MissingModelDetector()
         identity_model = identity_model if identity_model is not None else self.identity_selection.model or MissingIdentityModel()
+        req_algo = str(os.environ.get("MINIGAME_TRACKER", "") or "").strip().lower()
+        use_temporal = req_algo.startswith("temporal") or is_temporal_detector(detector)
+        if use_temporal:
+            return LieDetectorStateMachine(
+                enable_dialog_sentinel=True,
+                tracker_factory=lambda config=None: TemporalYoloTracker(config, detector=detector),
+            )
         return LieDetectorStateMachine(enable_dialog_sentinel=True,
             tracker_factory=lambda config=None: YoloMotionTracker(config,detector=detector,identity_model=identity_model))
 
@@ -606,17 +627,61 @@ class GlobalWebEngine:
                 pass
 
     # ---------------- 双机模式（D-055）：共享内存取图 + 24910 接管 ----------------
-    def _remote_cursor_template(self):
-        """读光标模板 PNG。cv2.imread 读不了中文路径，所以走 fromfile + imdecode。"""
-        path = str(self.settings_manager.get("remote_cursor_template", "") or "").strip()
-        if not path or not os.path.exists(path):
-            return None
-        try:
-            data = np.fromfile(path, dtype=np.uint8)
-            img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-            return img if img is not None and img.size else None
-        except Exception:
-            return None
+    def _remote_cursor_template(self) -> list[np.ndarray]:
+        """读一个或多个光标模板（支持单文件、; / , / 换行分隔多路径，或文件夹自动扫描 png/jpg/bmp）。
+
+        保持 np.fromfile + cv2.imdecode 中文路径安全读取；使用 IMREAD_UNCHANGED 以同时兼容
+        普通 3 通道截图（BGR）和带透明通道的 4 通道掩码指针 PNG（BGRA）。
+        """
+        raw = str(self.settings_manager.get("remote_cursor_template", "") or "").strip()
+        if not raw:
+            return []
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        exts = (".png", ".jpg", ".jpeg", ".bmp")
+        file_paths: list[str] = []
+        seen: set[str] = set()
+
+        def _add_file(fp: str) -> None:
+            norm = os.path.normcase(os.path.abspath(fp))
+            if norm not in seen:
+                seen.add(norm)
+                file_paths.append(fp)
+
+        tokens = [t.strip().strip('"').strip("'") for t in re.split(r"[;,\r\n]+", raw)]
+        for token in tokens:
+            if not token:
+                continue
+            path = token
+            if not os.path.isabs(path):
+                cand = os.path.join(root, path)
+                if os.path.exists(cand):
+                    path = cand
+            if os.path.isdir(path):
+                try:
+                    names = sorted(os.listdir(path))
+                except OSError as exc:
+                    print(f"[remote] 扫描光标模板目录失败：{path} ({exc})", flush=True)
+                    continue
+                for name in names:
+                    if name.lower().endswith(exts):
+                        fp = os.path.join(path, name)
+                        if os.path.isfile(fp):
+                            _add_file(fp)
+            elif os.path.isfile(path):
+                _add_file(path)
+            else:
+                print(f"[remote] 光标模板路径不存在：{token}", flush=True)
+
+        templates: list[np.ndarray] = []
+        for fp in file_paths:
+            try:
+                data = np.fromfile(fp, dtype=np.uint8)
+                img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+                if img is not None and img.size:
+                    templates.append(img)
+            except Exception as exc:
+                print(f"[remote] 读取光标模板失败：{fp} ({exc})", flush=True)
+        return templates
 
     def _ensure_remote_controller(self):
         """惰性建立接管通道与控制器；失败只记错误，不打断主循环。"""
@@ -631,6 +696,7 @@ class GlobalWebEngine:
             port=port,
             ttl_ms=int(self.settings_manager.get("remote_override_ttl_ms", 2000)),
             heartbeat_ms=int(self.settings_manager.get("remote_override_heartbeat_ms", 500)),
+            noreply=True,
         )
         try:
             client.connect()
@@ -638,28 +704,154 @@ class GlobalWebEngine:
             self.remote_error = f"连接接管通道 {host}:{port} 失败：{exc}"
             print(f"[remote] {self.remote_error}", flush=True)
             return None
+        templates = self._remote_cursor_template()
+        # 不再全局强塞 hotspot=(3,3)：由 RemoteOverrideController 按每张模板自动判定
+        # （方形对称准心如 38x38 Mobile_cursor_17.png 自动取中心 (19,19)，非对称手掌自动取指尖 (3,3)）
         self.remote_client = client
         self.remote_controller = RemoteOverrideController(
             client,
             self.capturer,
-            template=self._remote_cursor_template(),
-            locate_conf=float(self.settings_manager.get("remote_locate_conf", 0.85)),
+            template=templates or None,
+            locate_conf=float(self.settings_manager.get("remote_locate_conf", 0.75)),
             damping=float(self.settings_manager.get("remote_damping", 0.72)),
-            max_step_px=float(self.settings_manager.get("remote_max_step_px", 80.0)),
-            settle_px=float(self.settings_manager.get("remote_settle_px", 3.0)),
+            max_step_px=float(self.settings_manager.get("remote_max_step_px", 90.0)),
+            settle_px=float(self.settings_manager.get("remote_settle_px", 5.0)),
+            settle_delay_s=float(self.settings_manager.get("remote_settle_delay_s", 0.100)),
+            initial_gain=float(self.settings_manager.get("remote_initial_gain", 1.0)),
+            feedforward_lead_s=float(self.settings_manager.get("remote_feedforward_lead_s", 0.025)),
+            output_hz=float(self.settings_manager.get("remote_output_hz", 100.0)),
+            vision_period_s=float(self.settings_manager.get("remote_vision_period_s", 0.025)),
+            hardware_latency_s=float(self.settings_manager.get("remote_hardware_latency_s", 0.100)),
+            kp=float(self.settings_manager.get("remote_kp", 7.6)),
+            vel_tau_s=float(self.settings_manager.get("remote_vel_tau_s", 0.036)),
+            max_speed_px_s=float(self.settings_manager.get("remote_max_speed_px_s", 950.0)),
+            max_micro_step_cnt=int(self.settings_manager.get("remote_max_micro_step_cnt", 10)),
+            drift_corr_gain=float(self.settings_manager.get("remote_drift_corr_gain", 0.30)),
+            hold_enter_px=float(self.settings_manager.get("remote_hold_enter_px", 8.0)),
+            hold_exit_px=float(self.settings_manager.get("remote_hold_exit_px", 14.0)),
+            target_smooth_s=float(self.settings_manager.get("remote_target_smooth_s", 0.034)),
+            arc_max_ratio=float(self.settings_manager.get("remote_arc_max_ratio", 0.025)),
+            human_pursuit_enabled=bool(self.settings_manager.get("remote_human_pursuit_enabled", True)),
+            human_aim_drift_px=float(self.settings_manager.get("remote_human_aim_drift_px", 5.0)),
+            human_reversal_lag_s=float(self.settings_manager.get("remote_human_reversal_lag_s", 0.055)),
+            human_cadence_jitter=float(self.settings_manager.get("remote_human_cadence_jitter", 0.16)),
         )
         self.remote_error = None
-        print(f"[remote] 接管通道已连接 {host}:{port}", flush=True)
+        tpl_info = f"{len(templates)}张 {[tuple(t.shape) for t in templates]}" if templates else "None"
+        print(
+            f"[remote] 接管通道已连接 {host}:{port} tpl={tpl_info} "
+            f"out={self.remote_controller.output_hz:.0f}Hz smith_lat={self.remote_controller.hardware_latency_s*1000:.0f}ms "
+            f"kp={self.remote_controller.kp:.1f} tau={self.remote_controller.vel_tau_s*1000:.0f}ms "
+            f"gain0={self.remote_controller._gain_x:.2f} lead={self.remote_controller.feedforward_lead_s*1000:.0f}ms",
+            flush=True,
+        )
         return self.remote_controller
+
+    def _reset_result_dialog_wait(self) -> None:
+        self._result_wait_until = 0.0
+        self._result_esc_due = 0.0
+        self._result_esc_sent = 0
+        self._result_hit_streak = 0
+        self._result_miss_streak = 0
+        self._result_last_check = 0.0
+        self._result_last_kind = ""
+
+    def _sample_result_esc_delay(self) -> float:
+        """截断高斯拟人延迟（默认 1.15~1.85 s，均值 ~1.48 s），绝不使用固定死板时长。"""
+        lo = max(0.3, float(self.settings_manager.get("remote_result_esc_delay_min_s", 1.15)))
+        hi = max(lo + 0.1, float(self.settings_manager.get("remote_result_esc_delay_max_s", 1.85)))
+        mu = lo + (hi - lo) * 0.48
+        sigma = (hi - lo) * 0.28
+        return max(lo, min(hi, self._result_rng.gauss(mu, sigma)))
+
+    def _enter_result_dialog_wait(self, now: float) -> None:
+        """测谎结束后进入结算弹窗观察窗：停住鼠标但暂保接管，发现管理员弹窗后拟人按 ESC。"""
+        if self.remote_controller is not None:
+            self.remote_controller.pause_tracking()
+        self._reset_result_dialog_wait()
+        self._result_wait_until = now + 6.5
+        print("[remote] 测谎结束，进入结算弹窗观察窗（最多 6.5s，检出后拟人延迟按 ESC）", flush=True)
+
+    def _tick_remote_result_dialog(self, frame, now: float) -> None:
+        """非阻塞推进测谎结算弹窗识别与拟人按 ESC 关闭状态机。"""
+        if self._result_wait_until <= 0.0:
+            return
+        if self.remote_client is None or not self._remote_session_active:
+            self._reset_result_dialog_wait()
+            return
+        if now >= self._result_wait_until:
+            reason = "result_dialog_closed" if self._result_esc_sent > 0 else "result_wait_timeout"
+            self._stop_remote_session(reason)
+            return
+        # 每 ~80ms 检一次结算弹窗（耗时 <1.5ms）
+        if (now - self._result_last_check) < 0.08:
+            return
+        self._result_last_check = now
+        hit = self.result_dialog_detector.detect(frame)
+        if hit.detected:
+            self._result_hit_streak += 1
+            self._result_miss_streak = 0
+            self._result_last_kind = hit.kind
+            if self._result_hit_streak >= 2 and self._result_esc_due <= 0.0:
+                delay_s = self._sample_result_esc_delay()
+                self._result_esc_due = now + delay_s
+                # 若弹窗出现较晚，顺延观察窗确保能等到按完 ESC 并验证消失
+                self._result_wait_until = max(self._result_wait_until, self._result_esc_due + 2.2)
+                print(
+                    f"[remote] 检测到测谎结算弹窗 kind={hit.kind} score={hit.score:.2f}，"
+                    f"将在 {delay_s:.2f}s 后拟人按 ESC 关闭",
+                    flush=True,
+                )
+            elif self._result_esc_due > 0.0 and now >= self._result_esc_due:
+                hold_ms = self._result_rng.randint(58, 108)
+                try:
+                    self.remote_client.key_tap("esc", hold_ms=hold_ms)
+                    self._result_esc_sent += 1
+                    print(
+                        f"[remote] 已发送硬件 ESC 关闭结算弹窗（第 {self._result_esc_sent} 次, hold={hold_ms}ms）",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[remote] 发送硬件 ESC 失败：{exc}", flush=True)
+                    self._stop_remote_session("result_esc_error")
+                    return
+                if self._result_esc_sent >= 2:
+                    # 最多补按 1 次，给 0.45s 让画面刷新后交还控制权
+                    self._result_esc_due = now + 99.0
+                    self._result_wait_until = min(self._result_wait_until, now + 0.45)
+                else:
+                    # 若未关掉，1.1~1.5s 后拟人补按一次
+                    self._result_esc_due = now + self._result_rng.uniform(1.10, 1.50)
+        else:
+            self._result_hit_streak = 0
+            self._result_miss_streak += 1
+            if self._result_esc_sent > 0 and self._result_miss_streak >= 2:
+                print(f"[remote] 结算弹窗已确认关闭（kind={self._result_last_kind}），释放接管", flush=True)
+                self._stop_remote_session("result_dialog_closed")
 
     def _stop_remote_session(self, reason: str = "idle") -> None:
         """结束接管并归还控制权（幂等）。"""
+        self._reset_result_dialog_wait()
         self._remote_session_active = False
         controller, client = self.remote_controller, self.remote_client
         self.remote_controller = None
         self.remote_client = None
         self._remote_last_click_pos = None
         if controller is not None:
+            try:
+                _st = controller.status()
+                _cs = client.stats() if client is not None else {}
+                print(
+                    f"[remote] 接管结束 reason={reason} moves={_st.get('moves', 0)} "
+                    f"clicks={_st.get('clicks', 0)} locate_ok={_st.get('locate_ok', 0)} "
+                    f"(tpl={_st.get('locate_template', 0)},mot={_st.get('locate_motion', 0)}) "
+                    f"locate_fail={_st.get('locate_fail', 0)} "
+                    f"gain=({_st.get('gain_x')},{_st.get('gain_y')}) "
+                    f"last_err={_st.get('last_err')} client_move_rel={_cs.get('move_rel', 0)}",
+                    flush=True,
+                )
+            except Exception:
+                pass
             try:
                 controller.end(reason=reason)
             except Exception:
@@ -675,16 +867,22 @@ class GlobalWebEngine:
         controller = self._ensure_remote_controller()
         if controller is None:
             return
-        if entering or not self._remote_session_active:
+        if entering or not self._remote_session_active or not controller.active:
             controller.start(game_type=self.target_title or "liedetect", phase="ACTIVE")
             self._remote_session_active = True
         x, y = float(track_result.x), float(track_result.y)
-        # 点击不是每帧都做：首次到位点一次，目标挪开超过 60 px 再点。
-        want_click = bool(self.settings_manager.get("remote_click_enabled", True))
+        # 测谎是悬停机制，默认不点击；如显式开启点击，则目标挪开 >60px 再点一次。
+        want_click = bool(self.settings_manager.get("remote_click_enabled", False))
         if want_click and self._remote_last_click_pos is not None:
             lx, ly = self._remote_last_click_pos
             want_click = (x - lx) ** 2 + (y - ly) ** 2 > 60.0 ** 2
-        controller.submit_target(x, y, click=want_click)
+        controller.submit_target(
+            x,
+            y,
+            click=want_click,
+            confidence=float(getattr(track_result, "confidence", 1.0)),
+            bounds=getattr(track_result, "dialog_roi", None),
+        )
         if want_click:
             self._remote_last_click_pos = (x, y)
 
@@ -709,7 +907,8 @@ class GlobalWebEngine:
                     self.capturer = capturer
                     self.is_capturing = True
                 elif remote:
-                    self.remote_error = "共享内存 LocalKVM_Frame_v1 打不开，双机模式无画面来源"
+                    detail = get_last_open_error() or "双机模式无画面来源"
+                    self.remote_error = f"共享内存 LocalKVM_Frame_v1 打不开：{detail}"
                     print(f"[remote] {self.remote_error}", flush=True)
 
     def _generate_blank_frame(self, text="正在等待小游戏窗口画面..."):
@@ -736,6 +935,7 @@ class GlobalWebEngine:
         in_active_session = False
         session_start_perf = 0.0
         last_idle_check_time = 0.0
+        last_remote_retry = 0.0
         processing_timer = time.perf_counter()
         processing_frames = 0
         
@@ -915,10 +1115,37 @@ class GlobalWebEngine:
                     self.logger.start_session(cur_title, init_roi, sm_res.target_shape)
                     self.mouse_follower.reset_for_new_game()
 
+                # 双机模式：COUNTDOWN 阶段提前发 start 暂停 maple（防挂机走位/误按 ESC），回 IDLE 则自动释放
+                _remote_on = bool(self.settings_manager.get("remote_override_enabled", False))
+                if _remote_on:
+                    if sm_res.state in (DetectorState.COUNTDOWN, DetectorState.ACTIVE) and self._result_wait_until > 0.0:
+                        # 新测谎触发时立即中止上一局的结算弹窗等待
+                        self._reset_result_dialog_wait()
+                    if sm_res.state == DetectorState.COUNTDOWN and not self._remote_session_active:
+                        _rc = self._ensure_remote_controller()
+                        if _rc is not None:
+                            try:
+                                _rc.client.start(
+                                    game_type=self.target_title or "liedetect",
+                                    phase="COUNTDOWN",
+                                )
+                                self._remote_session_active = True
+                            except Exception as _exc:
+                                self.remote_error = f"COUNTDOWN 接管启动失败：{_exc}"
+                    elif (
+                        sm_res.state == DetectorState.IDLE
+                        and self._remote_session_active
+                        and not in_active_session
+                        and self._result_wait_until <= 0.0
+                    ):
+                        self._stop_remote_session("countdown_cancelled")
+                    elif sm_res.state == DetectorState.IDLE and self._result_wait_until > 0.0:
+                        self._tick_remote_result_dialog(frame, now)
+
                 # 小游戏进行中：实时更新物理鼠标跟随
                 if (sm_res.state == DetectorState.ACTIVE and sm_res.track_result and sm_res.track_result.initialized
                         and (self.runtime['algorithm_version'] not in ('recovery-v3','recovery-v4') or sm_res.track_result.confidence >= 0.45)):
-                    if bool(self.settings_manager.get("remote_override_enabled", False)):
+                    if _remote_on:
                         # 双机模式：目标走 24910 接管通道（视觉闭环 + 相对位移），
                         # MouseFollower 那边已经在 update_position 里直接返回，不会碰 Win32。
                         self._drive_remote_target(sm_res.track_result, sm_res.just_entered_active)
@@ -935,6 +1162,36 @@ class GlobalWebEngine:
                 if in_active_session:
                     offset_time = now - session_start_perf
                     motion_frame = self.mouse_follower.telemetry.close_frame()
+                    # 双机模式：把 RemoteOverrideController 的真实视觉光标/预测光标/增益与漂移回写进 session 日志
+                    if _remote_on and self.remote_controller is not None:
+                        if motion_frame is None:
+                            motion_frame = {}
+                        _rst = self.remote_controller.status()
+                        _obs = _rst.get("cursor")
+                        _est = _rst.get("est_cursor")
+                        _cur_pt = _obs if _obs is not None else _est
+                        _tgt_pt = _rst.get("target")
+                        if _tgt_pt is not None:
+                            motion_frame["target_point"] = [round(float(_tgt_pt[0]), 2), round(float(_tgt_pt[1]), 2)]
+                        if _cur_pt is not None:
+                            motion_frame["cursor_point"] = [round(float(_cur_pt[0]), 2), round(float(_cur_pt[1]), 2)]
+                        motion_frame["motion_backend"] = "remote-dual-loop-100hz"
+                        motion_frame["cursor_backend"] = (
+                            "remote-vision-smith" if _obs is not None else "remote-est-only"
+                        )
+                        motion_frame["cursor_age_ms"] = _rst.get("obs_age_ms")
+                        motion_frame["last_cursor_write_offset_ms"] = _rst.get("last_move_age_ms")
+                        motion_frame["motion_params"] = {
+                            "gain_x": _rst.get("gain_x"),
+                            "gain_y": _rst.get("gain_y"),
+                            "drift_px": _rst.get("last_drift_px"),
+                            "in_hold": _rst.get("in_hold"),
+                            "est_cursor": [round(float(_est[0]), 1), round(float(_est[1]), 1)] if _est is not None else None,
+                            "human_pursuit": _rst.get("human_pursuit_enabled"),
+                            "aim_drift_px": _rst.get("aim_drift_px"),
+                            "in_reversal_lag": _rst.get("in_reversal_lag"),
+                            "pulse_gain": _rst.get("pulse_gain"),
+                        }
                     # LIE_TRACK_PROFILE=1 时把逐阶段耗时带进会话日志，便于离线归因
                     stage_ms = getattr(self.state_machine.tracker, 'stage_ms', None)
                     if motion_frame is not None and stage_ms:
@@ -963,7 +1220,16 @@ class GlobalWebEngine:
                     in_active_session = False
                     self.logger.end_session()
                     self.mouse_follower.on_game_ended()
-                    self._stop_remote_session("game_end")
+                    if (
+                        _remote_on
+                        and self._remote_session_active
+                        and self.remote_client is not None
+                        and bool(self.settings_manager.get("remote_result_esc_enabled", True))
+                        and self.result_dialog_detector.ready
+                    ):
+                        self._enter_result_dialog_wait(now)
+                    else:
+                        self._stop_remote_session("game_end")
 
                     # 触发即时回放录像
                     if self.settings_manager.get("replay_record_enabled", True):
@@ -1013,6 +1279,31 @@ class GlobalWebEngine:
                 if in_active_session:
                     in_active_session = False
                     self.logger.end_session()
+                # 双机模式自动等待/附着 LocalKVM_Frame_v1（支持先开测谎端、后开 maple，或 maple 重启后自愈）
+                if bool(self.settings_manager.get("remote_override_enabled", False)):
+                    now_r = time.perf_counter()
+                    if now_r - last_remote_retry >= 1.0:
+                        last_remote_retry = now_r
+                        try:
+                            new_cap = open_frame_source(self.settings_manager, hwnd=0, target_fps=self.target_fps)
+                        except Exception as _exc:
+                            new_cap = None
+                            self.remote_error = f"共享内存附着异常：{_exc}"
+                        if new_cap is not None:
+                            with self.lock:
+                                if self.capturer is None:
+                                    self.capturer = new_cap
+                                    self.is_capturing = True
+                                    self.capture_mode = new_cap.capture_mode
+                                    self.target_title = "LocalKVM-SHM"
+                                    self.remote_error = None
+                                    print(f"[remote] 已自动接入共享内存 {new_cap.capture_mode}", flush=True)
+                                else:
+                                    new_cap.close()
+                        else:
+                            detail = get_last_open_error()
+                            if detail:
+                                self.remote_error = detail
                 with self.lock:
                     streamers = self.streamer_count
                 if streamers > 0:
@@ -1425,9 +1716,9 @@ HTML_PAGE = """<!DOCTYPE html>
                     <span class="switch-desc">maple 的 <code>override_server.py</code> 监听地址与端口。看门狗 TTL 2 s，心跳 500 ms；对端超时未收到心跳会自动归还控制权</span>
                 </div>
                 <div id="row-remote-template" class="form-group" style="margin: 8px 0 10px 0;">
-                    <label for="inp-remote-template">游戏指针模板（PNG 路径）</label>
-                    <input type="text" id="inp-remote-template" placeholder="留空 = 只用微动帧差定位" style="width:100%;" onchange="saveSettings()">
-                    <span class="switch-desc">用于首帧模板匹配（置信度阈值 0.85）。留空时每步都靠「微动 + 帧差」定位，慢一些且更容易被动画干扰</span>
+                    <label for="inp-remote-template">游戏指针模板（单文件 / 多路径 / 文件夹）</label>
+                    <input type="text" id="inp-remote-template" placeholder="支持填文件夹路径，或用 ; 分隔多个指针 PNG 路径" style="width:100%;" onchange="saveSettings()">
+                    <span class="switch-desc">支持单个 PNG、用 <code>;</code> / <code>,</code> / 换行分隔多个指针路径，或填文件夹路径自动扫描 <code>.png/.jpg/.bmp</code>（适配系统指针、游戏手指、测谎绿色光标切换）。留空时退回「微动帧差」定位</span>
                 </div>
                 <div id="row-remote-params" class="form-group" style="margin: 8px 0 10px 0;">
                     <label for="inp-remote-damping">闭环阻尼：<span id="remote-damping-value">0.72</span>

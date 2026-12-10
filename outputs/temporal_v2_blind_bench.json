@@ -1,0 +1,697 @@
+[
+  {
+    "video": "Desktop 2026.11.21 - 10.48.16.04.DVR20261201133753.mp4",
+    "legacy": {
+      "video": "Desktop 2026.11.21 - 10.48.16.04.DVR20261201133753.mp4",
+      "mode": "legacy",
+      "active_frames": 256,
+      "motion_frames": 180,
+      "track_ratio": 1.0,
+      "modes": {
+        "COUNTDOWN": 76,
+        "TRACK": 180
+      },
+      "total_ms": {
+        "mean": 26.27,
+        "p50": 25.07,
+        "p95": 32.75
+      },
+      "yolo_ms": {
+        "mean": 10.82,
+        "p50": 10.96,
+        "p95": 14.1
+      },
+      "reg_ms": {
+        "mean": 7.71,
+        "p50": 7.43,
+        "p95": 11.72
+      },
+      "assoc_ms": {
+        "mean": 4.02,
+        "p50": 3.1,
+        "p95": 9.31
+      },
+      "est_fps": 38.1,
+      "jitter_px": 3.77
+    },
+    "v1": {
+      "video": "Desktop 2026.11.21 - 10.48.16.04.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 256,
+      "motion_frames": 170,
+      "track_ratio": 0.953,
+      "modes": {
+        "COUNTDOWN": 86,
+        "COAST": 8,
+        "TRACK": 162
+      },
+      "total_ms": {
+        "mean": 15.58,
+        "p50": 15.56,
+        "p95": 18.7
+      },
+      "yolo_ms": {
+        "mean": 7.19,
+        "p50": 6.43,
+        "p95": 10.48
+      },
+      "reg_ms": {
+        "mean": 7.24,
+        "p50": 6.83,
+        "p95": 8.77
+      },
+      "assoc_ms": {
+        "mean": 0.36,
+        "p50": 0.35,
+        "p95": 0.58
+      },
+      "est_fps": 64.2,
+      "jitter_px": 1.49
+    },
+    "v2": {
+      "video": "Desktop 2026.11.21 - 10.48.16.04.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 256,
+      "motion_frames": 170,
+      "track_ratio": 0.953,
+      "modes": {
+        "COUNTDOWN": 86,
+        "COAST": 8,
+        "TRACK": 162
+      },
+      "total_ms": {
+        "mean": 16.72,
+        "p50": 16.54,
+        "p95": 21.3
+      },
+      "yolo_ms": {
+        "mean": 7.35,
+        "p50": 6.91,
+        "p95": 10.63
+      },
+      "reg_ms": {
+        "mean": 8.13,
+        "p50": 7.87,
+        "p95": 10.54
+      },
+      "assoc_ms": {
+        "mean": 0.38,
+        "p50": 0.36,
+        "p95": 0.64
+      },
+      "est_fps": 59.8,
+      "jitter_px": 1.24
+    },
+    "agree_v1": {
+      "n": 162,
+      "p50": 9.32,
+      "p90": 36.43,
+      "w25": 82.1
+    },
+    "agree_v2": {
+      "n": 162,
+      "p50": 9.78,
+      "p90": 34.14,
+      "w25": 82.7
+    }
+  },
+  {
+    "video": "Desktop 2026.11.22 - 20.48.21.02.DVR20261201133753.mp4",
+    "legacy": {
+      "video": "Desktop 2026.11.22 - 20.48.21.02.DVR20261201133753.mp4",
+      "mode": "legacy",
+      "active_frames": 254,
+      "motion_frames": 184,
+      "track_ratio": 0.984,
+      "modes": {
+        "COUNTDOWN": 70,
+        "COAST": 3,
+        "TRACK": 181
+      },
+      "total_ms": {
+        "mean": 26.02,
+        "p50": 25.22,
+        "p95": 33.98
+      },
+      "yolo_ms": {
+        "mean": 10.31,
+        "p50": 10.42,
+        "p95": 13.38
+      },
+      "reg_ms": {
+        "mean": 8.15,
+        "p50": 7.77,
+        "p95": 11.6
+      },
+      "assoc_ms": {
+        "mean": 3.76,
+        "p50": 2.85,
+        "p95": 8.4
+      },
+      "est_fps": 38.4,
+      "jitter_px": 3.68
+    },
+    "v1": {
+      "video": "Desktop 2026.11.22 - 20.48.21.02.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 254,
+      "motion_frames": 174,
+      "track_ratio": 0.954,
+      "modes": {
+        "COUNTDOWN": 80,
+        "COAST": 8,
+        "TRACK": 166
+      },
+      "total_ms": {
+        "mean": 16.93,
+        "p50": 16.74,
+        "p95": 20.89
+      },
+      "yolo_ms": {
+        "mean": 7.74,
+        "p50": 7.08,
+        "p95": 11.54
+      },
+      "reg_ms": {
+        "mean": 7.89,
+        "p50": 7.53,
+        "p95": 9.84
+      },
+      "assoc_ms": {
+        "mean": 0.42,
+        "p50": 0.37,
+        "p95": 0.8
+      },
+      "est_fps": 59.1,
+      "jitter_px": 1.48
+    },
+    "v2": {
+      "video": "Desktop 2026.11.22 - 20.48.21.02.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 254,
+      "motion_frames": 174,
+      "track_ratio": 0.954,
+      "modes": {
+        "COUNTDOWN": 80,
+        "COAST": 8,
+        "TRACK": 166
+      },
+      "total_ms": {
+        "mean": 16.87,
+        "p50": 16.71,
+        "p95": 21.29
+      },
+      "yolo_ms": {
+        "mean": 7.54,
+        "p50": 7.04,
+        "p95": 11.54
+      },
+      "reg_ms": {
+        "mean": 8.02,
+        "p50": 7.66,
+        "p95": 9.97
+      },
+      "assoc_ms": {
+        "mean": 0.42,
+        "p50": 0.37,
+        "p95": 0.87
+      },
+      "est_fps": 59.3,
+      "jitter_px": 1.81
+    },
+    "agree_v1": {
+      "n": 166,
+      "p50": 10.69,
+      "p90": 28.5,
+      "w25": 83.7
+    },
+    "agree_v2": {
+      "n": 166,
+      "p50": 10.4,
+      "p90": 30.69,
+      "w25": 78.9
+    }
+  },
+  {
+    "video": "Desktop 2026.11.22 - 21.52.22.03.DVR20261201133753.mp4",
+    "legacy": {
+      "video": "Desktop 2026.11.22 - 21.52.22.03.DVR20261201133753.mp4",
+      "mode": "legacy",
+      "active_frames": 289,
+      "motion_frames": 211,
+      "track_ratio": 0.82,
+      "modes": {
+        "COUNTDOWN": 78,
+        "TRACK": 173,
+        "COAST": 38
+      },
+      "total_ms": {
+        "mean": 26.08,
+        "p50": 25.14,
+        "p95": 33.37
+      },
+      "yolo_ms": {
+        "mean": 10.3,
+        "p50": 10.28,
+        "p95": 13.32
+      },
+      "reg_ms": {
+        "mean": 7.92,
+        "p50": 7.87,
+        "p95": 9.5
+      },
+      "assoc_ms": {
+        "mean": 3.8,
+        "p50": 2.97,
+        "p95": 8.88
+      },
+      "est_fps": 38.3,
+      "jitter_px": 4.79
+    },
+    "v1": {
+      "video": "Desktop 2026.11.22 - 21.52.22.03.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 289,
+      "motion_frames": 206,
+      "track_ratio": 0.976,
+      "modes": {
+        "COUNTDOWN": 83,
+        "TRACK": 201,
+        "COAST": 5
+      },
+      "total_ms": {
+        "mean": 16.74,
+        "p50": 16.83,
+        "p95": 20.46
+      },
+      "yolo_ms": {
+        "mean": 7.59,
+        "p50": 6.92,
+        "p95": 11.43
+      },
+      "reg_ms": {
+        "mean": 7.86,
+        "p50": 7.51,
+        "p95": 9.92
+      },
+      "assoc_ms": {
+        "mean": 0.42,
+        "p50": 0.37,
+        "p95": 0.84
+      },
+      "est_fps": 59.7,
+      "jitter_px": 2.44
+    },
+    "v2": {
+      "video": "Desktop 2026.11.22 - 21.52.22.03.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 289,
+      "motion_frames": 206,
+      "track_ratio": 0.956,
+      "modes": {
+        "COUNTDOWN": 83,
+        "TRACK": 197,
+        "COAST": 9
+      },
+      "total_ms": {
+        "mean": 16.82,
+        "p50": 17.01,
+        "p95": 20.68
+      },
+      "yolo_ms": {
+        "mean": 7.75,
+        "p50": 7.32,
+        "p95": 11.48
+      },
+      "reg_ms": {
+        "mean": 7.8,
+        "p50": 7.4,
+        "p95": 9.83
+      },
+      "assoc_ms": {
+        "mean": 0.4,
+        "p50": 0.36,
+        "p95": 0.64
+      },
+      "est_fps": 59.5,
+      "jitter_px": 1.29
+    },
+    "agree_v1": {
+      "n": 163,
+      "p50": 13.06,
+      "p90": 55.68,
+      "w25": 79.1
+    },
+    "agree_v2": {
+      "n": 161,
+      "p50": 14.63,
+      "p90": 54.29,
+      "w25": 77.6
+    }
+  },
+  {
+    "video": "Desktop 2026.11.22 - 22.25.24.04.DVR20261201133753.mp4",
+    "legacy": {
+      "video": "Desktop 2026.11.22 - 22.25.24.04.DVR20261201133753.mp4",
+      "mode": "legacy",
+      "active_frames": 352,
+      "motion_frames": 158,
+      "track_ratio": 1.0,
+      "modes": {
+        "COUNTDOWN": 194,
+        "TRACK": 158
+      },
+      "total_ms": {
+        "mean": 26.24,
+        "p50": 25.42,
+        "p95": 33.27
+      },
+      "yolo_ms": {
+        "mean": 10.33,
+        "p50": 10.29,
+        "p95": 13.55
+      },
+      "reg_ms": {
+        "mean": 8.09,
+        "p50": 7.94,
+        "p95": 10.3
+      },
+      "assoc_ms": {
+        "mean": 3.88,
+        "p50": 2.81,
+        "p95": 9.16
+      },
+      "est_fps": 38.1,
+      "jitter_px": 2.43
+    },
+    "v1": {
+      "video": "Desktop 2026.11.22 - 22.25.24.04.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 352,
+      "motion_frames": 149,
+      "track_ratio": 1.0,
+      "modes": {
+        "COUNTDOWN": 203,
+        "TRACK": 149
+      },
+      "total_ms": {
+        "mean": 16.98,
+        "p50": 16.88,
+        "p95": 21.16
+      },
+      "yolo_ms": {
+        "mean": 7.58,
+        "p50": 7.02,
+        "p95": 11.09
+      },
+      "reg_ms": {
+        "mean": 8.14,
+        "p50": 7.79,
+        "p95": 10.86
+      },
+      "assoc_ms": {
+        "mean": 0.39,
+        "p50": 0.36,
+        "p95": 0.65
+      },
+      "est_fps": 58.9,
+      "jitter_px": 1.49
+    },
+    "v2": {
+      "video": "Desktop 2026.11.22 - 22.25.24.04.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 352,
+      "motion_frames": 149,
+      "track_ratio": 1.0,
+      "modes": {
+        "COUNTDOWN": 203,
+        "TRACK": 149
+      },
+      "total_ms": {
+        "mean": 17.08,
+        "p50": 17.12,
+        "p95": 20.68
+      },
+      "yolo_ms": {
+        "mean": 7.81,
+        "p50": 7.03,
+        "p95": 11.5
+      },
+      "reg_ms": {
+        "mean": 7.96,
+        "p50": 7.65,
+        "p95": 9.44
+      },
+      "assoc_ms": {
+        "mean": 0.42,
+        "p50": 0.36,
+        "p95": 0.92
+      },
+      "est_fps": 58.5,
+      "jitter_px": 1.36
+    },
+    "agree_v1": {
+      "n": 149,
+      "p50": 7.46,
+      "p90": 18.22,
+      "w25": 96.6
+    },
+    "agree_v2": {
+      "n": 149,
+      "p50": 6.85,
+      "p90": 20.65,
+      "w25": 94.6
+    }
+  },
+  {
+    "video": "Desktop 2026.11.23 - 13.15.24.02.DVR20261201133753.mp4",
+    "legacy": {
+      "video": "Desktop 2026.11.23 - 13.15.24.02.DVR20261201133753.mp4",
+      "mode": "legacy",
+      "active_frames": 268,
+      "motion_frames": 190,
+      "track_ratio": 0.984,
+      "modes": {
+        "COUNTDOWN": 78,
+        "TRACK": 187,
+        "COAST": 3
+      },
+      "total_ms": {
+        "mean": 26.17,
+        "p50": 25.33,
+        "p95": 33.35
+      },
+      "yolo_ms": {
+        "mean": 10.38,
+        "p50": 10.6,
+        "p95": 13.28
+      },
+      "reg_ms": {
+        "mean": 8.05,
+        "p50": 7.96,
+        "p95": 10.4
+      },
+      "assoc_ms": {
+        "mean": 3.72,
+        "p50": 2.85,
+        "p95": 8.5
+      },
+      "est_fps": 38.2,
+      "jitter_px": 3.22
+    },
+    "v1": {
+      "video": "Desktop 2026.11.23 - 13.15.24.02.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 268,
+      "motion_frames": 185,
+      "track_ratio": 0.995,
+      "modes": {
+        "COUNTDOWN": 83,
+        "TRACK": 184,
+        "COAST": 1
+      },
+      "total_ms": {
+        "mean": 16.95,
+        "p50": 16.86,
+        "p95": 20.68
+      },
+      "yolo_ms": {
+        "mean": 7.79,
+        "p50": 7.61,
+        "p95": 11.44
+      },
+      "reg_ms": {
+        "mean": 7.87,
+        "p50": 7.5,
+        "p95": 9.65
+      },
+      "assoc_ms": {
+        "mean": 0.41,
+        "p50": 0.37,
+        "p95": 0.64
+      },
+      "est_fps": 59.0,
+      "jitter_px": 1.62
+    },
+    "v2": {
+      "video": "Desktop 2026.11.23 - 13.15.24.02.DVR20261201133753.mp4",
+      "mode": "temporal",
+      "active_frames": 268,
+      "motion_frames": 185,
+      "track_ratio": 0.989,
+      "modes": {
+        "COUNTDOWN": 83,
+        "TRACK": 183,
+        "COAST": 2
+      },
+      "total_ms": {
+        "mean": 16.83,
+        "p50": 16.81,
+        "p95": 21.21
+      },
+      "yolo_ms": {
+        "mean": 7.6,
+        "p50": 7.17,
+        "p95": 11.22
+      },
+      "reg_ms": {
+        "mean": 7.91,
+        "p50": 7.66,
+        "p95": 10.06
+      },
+      "assoc_ms": {
+        "mean": 0.41,
+        "p50": 0.36,
+        "p95": 0.68
+      },
+      "est_fps": 59.4,
+      "jitter_px": 1.42
+    },
+    "agree_v1": {
+      "n": 182,
+      "p50": 8.49,
+      "p90": 21.33,
+      "w25": 92.9
+    },
+    "agree_v2": {
+      "n": 181,
+      "p50": 8.08,
+      "p90": 23.43,
+      "w25": 91.2
+    }
+  },
+  {
+    "video": "cycle_00065.avi",
+    "legacy": {
+      "video": "cycle_00065.avi",
+      "mode": "legacy",
+      "active_frames": 360,
+      "motion_frames": 360,
+      "track_ratio": 0.569,
+      "modes": {
+        "COAST": 155,
+        "TRACK": 205
+      },
+      "total_ms": {
+        "mean": 28.45,
+        "p50": 27.62,
+        "p95": 34.82
+      },
+      "yolo_ms": {
+        "mean": 10.0,
+        "p50": 9.82,
+        "p95": 12.92
+      },
+      "reg_ms": {
+        "mean": 10.65,
+        "p50": 10.5,
+        "p95": 12.53
+      },
+      "assoc_ms": {
+        "mean": 3.87,
+        "p50": 2.9,
+        "p95": 8.75
+      },
+      "est_fps": 35.1,
+      "jitter_px": 2.71
+    },
+    "v1": {
+      "video": "cycle_00065.avi",
+      "mode": "temporal",
+      "active_frames": 360,
+      "motion_frames": 360,
+      "track_ratio": 0.978,
+      "modes": {
+        "COAST": 8,
+        "TRACK": 352
+      },
+      "total_ms": {
+        "mean": 14.67,
+        "p50": 14.31,
+        "p95": 17.85
+      },
+      "yolo_ms": {
+        "mean": 6.52,
+        "p50": 5.5,
+        "p95": 10.2
+      },
+      "reg_ms": {
+        "mean": 7.03,
+        "p50": 6.76,
+        "p95": 8.94
+      },
+      "assoc_ms": {
+        "mean": 0.37,
+        "p50": 0.35,
+        "p95": 0.81
+      },
+      "est_fps": 68.2,
+      "jitter_px": 1.69
+    },
+    "v2": {
+      "video": "cycle_00065.avi",
+      "mode": "temporal",
+      "active_frames": 360,
+      "motion_frames": 360,
+      "track_ratio": 0.983,
+      "modes": {
+        "COAST": 6,
+        "TRACK": 354
+      },
+      "total_ms": {
+        "mean": 14.8,
+        "p50": 14.81,
+        "p95": 18.05
+      },
+      "yolo_ms": {
+        "mean": 6.7,
+        "p50": 5.96,
+        "p95": 10.53
+      },
+      "reg_ms": {
+        "mean": 7.01,
+        "p50": 6.64,
+        "p95": 9.03
+      },
+      "assoc_ms": {
+        "mean": 0.37,
+        "p50": 0.35,
+        "p95": 0.72
+      },
+      "est_fps": 67.6,
+      "jitter_px": 1.76
+    },
+    "agree_v1": {
+      "n": 203,
+      "p50": 17.89,
+      "p90": 144.8,
+      "w25": 53.7
+    },
+    "agree_v2": {
+      "n": 205,
+      "p50": 16.3,
+      "p90": 141.98,
+      "w25": 55.6
+    }
+  }
+]

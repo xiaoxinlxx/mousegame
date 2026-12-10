@@ -384,6 +384,118 @@ class LocateTests(unittest.TestCase):
         res = ctrl.locate_by_motion(static, static.copy(), hint=None, expected_shift=(24, 18))
         self.assertFalse(res.ok)
 
+    def test_bgra_masked_template_matches_across_backgrounds_with_hotspot(self):
+        """4 通道 BGRA 透明掩码模板在不同背景色上都能命中，且坐标按 hotspot 返回指尖位置。"""
+        bgr = np.zeros((20, 16, 3), np.uint8)
+        pts = np.array([[2, 2], [2, 16], [6, 12], [9, 18], [12, 17], [9, 11], [14, 11]], np.int32)
+        cv2.fillPoly(bgr, [pts], (255, 255, 255))
+        cv2.polylines(bgr, [pts], True, (0, 0, 0), 1)
+        mask = np.zeros((20, 16), np.uint8)
+        cv2.fillPoly(mask, [pts], 255)
+        cv2.polylines(mask, [pts], True, 255, 2)
+        tpl = np.dstack([bgr, mask])
+
+        provider = MockFrameProvider(cursor=(100, 100))
+        client = LoopbackClient(provider)
+        ctrl = RemoteOverrideController(
+            client, provider, template=tpl, locate_conf=0.80, hotspot=(2.0, 2.0)
+        )
+        for bg_color in ((30, 110, 40), (180, 130, 80)):
+            frame = np.full((280, 360, 3), bg_color, dtype=np.uint8)
+            x0, y0 = 150, 120
+            m = tpl[:, :, 3] > 127
+            roi = frame[y0:y0 + 20, x0:x0 + 16]
+            roi[m] = tpl[:, :, :3][m]
+            res = ctrl.locate_cursor(frame, allow_probe=False)
+            self.assertTrue(res.ok, f"背景 {bg_color} 下掩码模板应命中")
+            self.assertEqual(res.method, "template")
+            self.assertLess(abs(res.x - (x0 + 2.0)), 1.5)
+            self.assertLess(abs(res.y - (y0 + 2.0)), 1.5)
+
+    def test_motion_without_template_ignores_large_liedetect_shape(self):
+        """无模板时 140x150 的大测谎图形移动不能被误认为鼠标光标。"""
+        before = np.full((400, 500, 3), 50, dtype=np.uint8)
+        after = before.copy()
+        after[100:250, 120:260] = 220  # 140x150 大面积色块
+        provider = MockFrameProvider(cursor=(100, 100))
+        client = LoopbackClient(provider)
+        ctrl = RemoteOverrideController(client, provider, template=None)
+        res = ctrl.locate_by_motion(before, after, hint=None, expected_shift=(24, 18))
+        self.assertFalse(res.ok, "140x150 测谎大图形应被尺度上限过滤掉")
+
+    def test_multi_template_switches_between_cursor_shapes(self):
+        """传入 [tpl_a, tpl_b, tpl_c] 时，光标在多形态间切换均能准确命中，且单模板属性向后兼容。"""
+        tpl_a = cursor_patch()  # 16x12 白色箭头
+        tpl_b = np.zeros((18, 18, 3), np.uint8)  # 绿色圆环/准星（模拟测谎区绿色光标）
+        cv2.circle(tpl_b, (9, 9), 7, (40, 230, 60), 2)
+        cv2.line(tpl_b, (9, 1), (9, 16), (255, 255, 255), 1)
+        cv2.line(tpl_b, (1, 9), (16, 9), (255, 255, 255), 1)
+        tpl_c = np.zeros((14, 14, 3), np.uint8)  # 橙色菱形
+        pts_c = np.array([[7, 1], [12, 7], [7, 12], [1, 7]], np.int32)
+        cv2.fillPoly(tpl_c, [pts_c], (20, 150, 240))
+
+        provider = MockFrameProvider(cursor=(120, 120))
+        client = LoopbackClient(provider)
+        ctrl = RemoteOverrideController(
+            client, provider, template=[tpl_a, tpl_b, tpl_c], locate_conf=0.82, jitter_px=0.0
+        )
+        self.assertEqual(len(ctrl.templates), 3)
+        self.assertIsNotNone(ctrl.template)
+        self.assertEqual(ctrl.template.shape, tpl_a.shape)
+
+        def _render_with(tpl, cx, cy):
+            frame = provider.bg.copy()
+            th, tw = tpl.shape[:2]
+            x0, y0 = cx - tw // 2, cy - th // 2
+            frame[y0:y0 + th, x0:x0 + tw] = tpl
+            return frame
+
+        # 形态 A 全图命中
+        fr_a = _render_with(tpl_a, 140, 110)
+        res_a = ctrl.locate_cursor(fr_a, allow_probe=False)
+        self.assertTrue(res_a.ok)
+        self.assertEqual(res_a.method, "template")
+        self.assertLess(abs(res_a.x - 140), 2.0)
+        self.assertLess(abs(res_a.y - 110), 2.0)
+
+        # 切到形态 B：带 hint 局部 ROI 命中
+        fr_b = _render_with(tpl_b, 165, 130)
+        res_b_roi = ctrl.locate_cursor(fr_b, hint=(140, 110), allow_probe=False)
+        self.assertTrue(res_b_roi.ok)
+        self.assertEqual(res_b_roi.method, "template-roi")
+        self.assertLess(abs(res_b_roi.x - 165), 2.0)
+        self.assertLess(abs(res_b_roi.y - 130), 2.0)
+
+        # 形态 B 远跳出 ROI 后回退全图多模板命中
+        fr_b_far = _render_with(tpl_b, 310, 230)
+        res_b_full = ctrl.locate_cursor(fr_b_far, hint=(50, 50), allow_probe=False)
+        self.assertTrue(res_b_full.ok)
+        self.assertEqual(res_b_full.method, "template")
+        self.assertLess(abs(res_b_full.x - 310), 2.0)
+        self.assertLess(abs(res_b_full.y - 230), 2.0)
+
+        # 单 np.ndarray 传参保持原行为
+        ctrl_single = RemoteOverrideController(client, provider, template=tpl_a, locate_conf=0.82)
+        self.assertEqual(len(ctrl_single.templates), 1)
+        res_single = ctrl_single.locate_cursor(fr_a, allow_probe=False)
+        self.assertTrue(res_single.ok)
+        self.assertEqual(res_single.method, "template")
+
+    def test_multi_template_ambiguous_falls_back_to_motion(self):
+        """多模板下若得分最高模板出现两个同分候选，仍应回退到微动帧差。"""
+        tpl_b = np.zeros((18, 18, 3), np.uint8)
+        cv2.circle(tpl_b, (9, 9), 7, (40, 230, 60), 2)
+        provider = MockFrameProvider(cursor=(90, 80), decoys=[(280, 220)])
+        client = LoopbackClient(provider)
+        ctrl = RemoteOverrideController(
+            client, provider, template=[provider.patch, tpl_b], jitter_px=0.0
+        )
+        res = ctrl.locate_cursor(provider.render())
+        self.assertTrue(res.ok)
+        self.assertEqual(res.method, "motion")
+        self.assertLess(abs(res.x - 114), 6.0)
+        self.assertLess(abs(res.y - 98), 6.0)
+
 
 # ------------------------------------------------------------------ 闭环测试
 class ClosedLoopTests(unittest.TestCase):
@@ -429,6 +541,167 @@ class ClosedLoopTests(unittest.TestCase):
         stats = ctrl.move_to(260, 200, start=(60, 60))
         self.assertTrue(stats.converged, f"带增益也应收敛，err={stats.err_end}")
         self.assertLessEqual(stats.err_end, 3.0)
+
+    def test_adaptive_gain_converges_under_225_windows_gain(self):
+        """实测游戏机 Windows 指针增益 ~2.25 px/count：在线增益自适应必须不振荡并收敛。"""
+        provider = MockFrameProvider(cursor=(50, 50))
+        client = LoopbackClient(provider, gain=2.25)
+        ctrl = RemoteOverrideController(
+            client,
+            provider,
+            template=provider.patch,
+            jitter_px=0.0,
+            damping=0.70,
+            max_step_px=90.0,
+            settle_px=4.0,
+            initial_gain=1.0,
+            adaptive_gain=True,
+        )
+        stats = ctrl.move_to(280, 210, start=(50, 50))
+        self.assertTrue(stats.converged, f"2.25x 增益下应快速收敛，err={stats.err_end}")
+        self.assertLessEqual(stats.err_end, 4.0)
+        self.assertGreater(ctrl.stats["gain_x"], 1.7, f"gain_x 应自适应上调，实际 {ctrl.stats['gain_x']}")
+
+    def test_live_worker_tracks_continuously_moving_target(self):
+        """连续移动目标下，跟随线程每步都抢占读取最新目标+速度前馈，不卡死在旧目标上。"""
+        provider = MockFrameProvider(width=500, height=360, cursor=(100, 120))
+        client = LoopbackClient(provider, gain=2.25)
+        ctrl = RemoteOverrideController(
+            client,
+            provider,
+            template=provider.patch,
+            jitter_px=0.0,
+            damping=0.72,
+            max_step_px=90.0,
+            settle_px=5.0,
+            settle_delay_s=0.005,
+            initial_gain=2.0,
+            feedforward_lead_s=0.03,
+        )
+        ctrl.start()
+        try:
+            t0 = time.perf_counter()
+            errs = []
+            for i in range(18):
+                dt = time.perf_counter() - t0
+                tx = 120.0 + 180.0 * dt
+                ty = 120.0 + 90.0 * dt
+                ctrl.submit_target(tx, ty, click=False)
+                time.sleep(0.02)
+                if i >= 6:
+                    errs.append(
+                        ((provider.cursor[0] - tx) ** 2 + (provider.cursor[1] - ty) ** 2) ** 0.5
+                    )
+            self.assertTrue(errs)
+            self.assertLess(float(np.mean(errs)), 25.0, f"移动目标平均误差过大：{np.mean(errs):.1f}px")
+        finally:
+            ctrl.end()
+
+    def test_dual_loop_smith_predictor_smooth_under_80ms_hardware_delay(self):
+        """模拟真实双机 80ms 视觉回传延迟：100Hz 微步 + Smith 预估器应丝滑跟踪、零大步、零振荡。"""
+        from collections import deque
+
+        provider = MockFrameProvider(width=640, height=440, cursor=(140, 200))
+        client = LoopbackClient(provider, gain=1.05)
+
+        # 构造带 80ms 真实延迟的帧源包装
+        class DelayedProvider:
+            def __init__(self, base, delay_s=0.080):
+                self.base = base
+                self.delay_s = delay_s
+                self.buf = deque()
+                self.fid = 0
+
+            def _snapshot(self):
+                self.buf.append((time.perf_counter(), tuple(self.base.cursor)))
+                cutoff = time.perf_counter() - 0.5
+                while len(self.buf) > 2 and self.buf[0][0] < cutoff:
+                    self.buf.popleft()
+
+            def wait_new_frame(self, last_id, timeout=0.05):
+                self._snapshot()
+                t_query = time.perf_counter() - self.delay_s
+                pos = self.buf[0][1]
+                for ts, p in self.buf:
+                    if ts <= t_query:
+                        pos = p
+                    else:
+                        break
+                saved = list(self.base.cursor)
+                self.base.cursor = [pos[0], pos[1]]
+                frame = self.base.render()
+                self.base.cursor = saved
+                self.fid += 1
+                return frame, False, self.fid
+
+        dprov = DelayedProvider(provider, delay_s=0.080)
+        orig_mv = client.move_rel
+
+        def _snap_move(dx, dy):
+            r = orig_mv(dx, dy)
+            dprov._snapshot()
+            return r
+
+        client.move_rel = _snap_move
+        ctrl = RemoteOverrideController(
+            client,
+            dprov,
+            template=provider.patch,
+            output_hz=100.0,
+            vision_period_s=0.035,
+            hardware_latency_s=0.080,
+            kp=7.8,
+            vel_tau_s=0.036,
+            max_micro_step_cnt=10,
+            initial_gain=1.0,
+            feedforward_lead_s=0.020,
+            arc_max_ratio=0.0,
+        )
+        ctrl.start()
+        try:
+            t0 = time.perf_counter()
+            errs = []
+            while True:
+                dt = time.perf_counter() - t0
+                if dt > 0.75:
+                    break
+                tx = 180.0 + 220.0 * dt
+                ty = 200.0 + 45.0 * np.sin(3.5 * dt)
+                ctrl.submit_target(tx, ty, click=False)
+                dprov._snapshot()
+                if dt >= 0.25:
+                    errs.append(float(np.hypot(provider.cursor[0] - tx, provider.cursor[1] - ty)))
+                time.sleep(0.025)
+            moves = client.move_ops()
+            self.assertGreater(len(moves), 25, f"100Hz 连续输出应产生高频微步，实际仅 {len(moves)} 步")
+            max_cnt = max(max(abs(m[1]), abs(m[2])) for m in moves)
+            self.assertLessEqual(max_cnt, 10, f"微步应锁死在 <=10 count 线性区，实际最大 {max_cnt}")
+            self.assertLess(float(np.mean(errs)), 25.0, f"80ms 延迟下 Smith 预估误差过大：{np.mean(errs):.1f}px")
+            # 单向水平追击期间不得出现高频 X 方向反复反转抽搐
+            xs = [m[1] for m in moves[10:] if m[1] != 0]
+            reversals = sum(1 for a, b in zip(xs, xs[1:]) if a * b < 0)
+            self.assertLessEqual(reversals, 1, f"水平平滑追击不应左右反转晃动，实际反转 {reversals} 次")
+        finally:
+            ctrl.end()
+
+    def test_assets_cursors_dir_sets_center_hotspot_for_square_reticle_and_tip_for_glove(self):
+        """assets/cursors 中 38x38 对称绿准心应取中心 (19,19)，28x21 手掌应取指尖 (3,3)。"""
+        from tools.web_gui_server import GlobalWebEngine
+
+        class FakeMgr:
+            def get(self, k, default=None):
+                return "assets/cursors" if k == "remote_cursor_template" else default
+
+        class Fake:
+            settings_manager = FakeMgr()
+
+        tpls = GlobalWebEngine._remote_cursor_template(Fake())
+        self.assertGreaterEqual(len(tpls), 2, f"assets/cursors 应至少加载 2 张模板，实际 {len(tpls)}")
+        provider = MockFrameProvider(cursor=(100, 100))
+        ctrl = RemoteOverrideController(LoopbackClient(provider), provider, template=tpls)
+        by_shape = {(e["th"], e["tw"]): (e["hx"], e["hy"]) for e in ctrl._compiled_templates}
+        self.assertEqual(by_shape[(38, 38)], (19.0, 19.0), "38x38 对称准心热点必须是中心 (19,19)")
+        self.assertEqual(by_shape[(28, 21)], (3.0, 3.0), "28x21 非对称手掌热点必须是指尖 (3,3)")
 
     def test_jitter_zero_near_target(self):
         provider = MockFrameProvider(cursor=(100, 100))
@@ -723,6 +996,277 @@ class RemoteToggleTests(unittest.TestCase):
         GlobalWebEngine._apply_remote_toggle(f, True)
         self.assertEqual(f.calls, [], "追踪中不能换 capturer")
         self.assertIn("正在追踪", f.remote_error or "")
+
+    def test_remote_cursor_template_loads_bgra_relative_path(self):
+        """相对路径 assets/maple_cursor.png 应被解析为含 4 通道 BGRA 掩码模板的列表。"""
+        from tools.web_gui_server import GlobalWebEngine
+
+        class FakeMgr:
+            def get(self, k, default=None):
+                if k == "remote_cursor_template":
+                    return "assets/maple_cursor.png"
+                return default
+
+        f = self._fake("IDLE")
+        f.settings_manager = FakeMgr()
+        tpls = GlobalWebEngine._remote_cursor_template(f)
+        self.assertIsInstance(tpls, list)
+        self.assertEqual(len(tpls), 1)
+        self.assertEqual(tpls[0].ndim, 3)
+        self.assertEqual(tpls[0].shape[2], 4, f"应保留 alpha 透明通道，实际 shape={tpls[0].shape}")
+
+    def test_remote_cursor_template_supports_multi_paths_and_directory(self):
+        """支持文件夹自动扫描（含中文路径 .png/.jpg/.bmp）以及 ;/,/换行分隔的多路径。"""
+        import os
+        import tempfile
+        from tools.web_gui_server import GlobalWebEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cn_dir = os.path.join(tmp, "指针模板")
+            os.makedirs(cn_dir, exist_ok=True)
+            p1 = os.path.join(cn_dir, "手指.png")
+            p2 = os.path.join(cn_dir, "绿圈.jpg")
+            p3 = os.path.join(cn_dir, "箭头.bmp")
+            p_txt = os.path.join(cn_dir, "说明.txt")
+
+            ok1, b1 = cv2.imencode(".png", cursor_patch())
+            ok2, b2 = cv2.imencode(".jpg", cursor_patch())
+            ok3, b3 = cv2.imencode(".bmp", cursor_patch())
+            self.assertTrue(ok1 and ok2 and ok3)
+            b1.tofile(p1)
+            b2.tofile(p2)
+            b3.tofile(p3)
+            with open(p_txt, "w", encoding="utf-8") as fh:
+                fh.write("ignore me")
+
+            def _load(val):
+                class FakeMgr:
+                    def get(self, k, default=None):
+                        return val if k == "remote_cursor_template" else default
+
+                f = self._fake("IDLE")
+                f.settings_manager = FakeMgr()
+                return GlobalWebEngine._remote_cursor_template(f)
+
+            # 1) 文件夹扫描应读取 3 张图，忽略 .txt
+            dir_tpls = _load(cn_dir)
+            self.assertEqual(len(dir_tpls), 3)
+
+            # 2) 分号/逗号/换行混合分隔 + 去重
+            multi_tpls = _load(f"{p1}; {p2},\n{p3};{p1}")
+            self.assertEqual(len(multi_tpls), 3)
+
+            # 3) 空值或不存在路径返回空列表
+            self.assertEqual(_load(""), [])
+            self.assertEqual(_load(os.path.join(tmp, "不存在.png")), [])
+
+    def test_human_pursuit_reversal_lag_cadence_jitter_and_status_telemetry(self):
+        """真人拟人双环：180°折返应触发反应滞后，发包节拍有界抖动，status 输出完整光标遥测。"""
+        import random
+        clock = [0.0]
+
+        def now():
+            return clock[0]
+
+        prov = MockFrameProvider(cursor=(200.0, 200.0))
+
+        class _Client:
+            def __init__(self):
+                self.moves = []
+
+            def start(self, **kw):
+                pass
+
+            def end(self, **kw):
+                pass
+
+            def move_rel(self, dx, dy):
+                self.moves.append((dx, dy))
+                prov.cursor[0] += dx
+                prov.cursor[1] += dy
+
+        cli = _Client()
+        ctrl = RemoteOverrideController(
+            cli,
+            prov,
+            template=prov.patch,
+            hardware_latency_s=0.0,
+            human_pursuit_enabled=True,
+            human_aim_drift_px=11.0,
+            human_reversal_lag_s=0.085,
+            human_cadence_jitter=0.16,
+            rng=random.Random(2026),
+            clock=now,
+            sleeper=lambda _: None,
+        )
+        ctrl._active = True
+        ctrl._reset_dual_loop_state((200.0, 200.0))
+        ctrl.cursor = (200.0, 200.0)
+
+        # 1) 验证发包周期抖动落在 [base*(1-j), base*(1+j)] 且不全相等
+        periods = [ctrl._next_step_period(0.010) for _ in range(40)]
+        self.assertGreater(max(periods) - min(periods), 0.001)
+        self.assertTrue(all(0.0083 <= p <= 0.0117 for p in periods))
+
+        # 2) 目标先向右匀速移动 0.4s，再突然 180° 折返向左 -> 触发 in_reversal_lag
+        x = 200.0
+        for _ in range(40):
+            clock[0] += 0.010
+            x += 2.0  # +200 px/s
+            ctrl.submit_target(x, 200.0)
+            ctrl._motion_step(0.010)
+        self.assertFalse(ctrl.status()["in_reversal_lag"])
+
+        triggered = False
+        for _ in range(25):
+            clock[0] += 0.010
+            x -= 2.4  # -240 px/s 急折返
+            ctrl.submit_target(x, 200.0)
+            ctrl._motion_step(0.010)
+            if ctrl.status()["in_reversal_lag"]:
+                triggered = True
+                break
+        self.assertTrue(triggered, "180°急折返应触发真人反应滞后窗口 in_reversal_lag")
+
+        st = ctrl.status()
+        self.assertTrue(st["human_pursuit_enabled"])
+        self.assertIsNotNone(st["est_cursor"])
+        self.assertIsNotNone(st["obs_age_ms"])
+        self.assertIsNotNone(st["last_move_age_ms"])
+        self.assertGreaterEqual(st["aim_drift_px"], 0.0)
+        self.assertLessEqual(st["aim_drift_px"], 12.0)
+
+    def test_result_dialog_detector_and_humanized_esc_dismiss(self):
+        """测谎结算弹窗识别（pass/fail）+ 非阻塞拟人延迟(>1.1s)发 key_tap('esc') + 消失后释放接管。"""
+        import random
+        from pathlib import Path
+        from tracker.result_dialog_detector import ResultDialogDetector
+        from tools.web_gui_server import GlobalWebEngine
+
+        det = ResultDialogDetector()
+        self.assertTrue(det.ready, "assets/confirm_dialog 应已就绪 3 张管理员模板")
+
+        # 1) 空白背景不得误报
+        blank = np.full((768, 1366, 3), (60, 50, 40), dtype=np.uint8)
+        self.assertFalse(det.detect(blank).detected)
+
+        # 2) 把真实 UIAdmin0_pass.png 贴到画面中心 -> 必须准确检出 kind='pass'
+        p_pass = Path(__file__).resolve().parent.parent / "assets" / "confirm_dialog" / "UIAdmin0_pass.png"
+        admin = cv2.imdecode(np.fromfile(str(p_pass), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        frame_popup = blank.copy()
+        ah, aw = admin.shape[:2]
+        ox, oy = 600, 320
+        alpha = (admin[:, :, 3:4].astype(np.float32) / 255.0)
+        roi = frame_popup[oy:oy + ah, ox:ox + aw].astype(np.float32)
+        frame_popup[oy:oy + ah, ox:ox + aw] = (
+            admin[:, :, :3].astype(np.float32) * alpha + roi * (1.0 - alpha)
+        ).astype(np.uint8)
+        hit = det.detect(frame_popup)
+        self.assertTrue(hit.detected, f"应检出测谎通过弹窗，score={hit.score}")
+        self.assertEqual(hit.kind, "pass")
+
+        # 3) 验证非阻塞状态机：连续 2 帧检出 → 延迟 1.15~1.85s → 发 key_tap('esc') → 消失 2 帧释放接管
+        class _FakeClient:
+            def __init__(self):
+                self.taps = []
+
+            def key_tap(self, key="esc", *, hold_ms=75):
+                self.taps.append((key, hold_ms))
+
+        class _FakeMgr:
+            def get(self, k, default=None):
+                return default
+
+        eng = self._fake("IDLE")
+        eng.settings_manager = _FakeMgr()
+        eng.result_dialog_detector = det
+        eng.remote_client = _FakeClient()
+        eng.remote_controller = None
+        eng._remote_session_active = True
+        eng._result_rng = random.Random(7)
+        eng.stopped_reasons = []
+        eng._stop_remote_session = lambda reason="idle": (
+            eng.stopped_reasons.append(reason),
+            GlobalWebEngine._reset_result_dialog_wait(eng),
+            setattr(eng, "_remote_session_active", False),
+        )
+        eng._reset_result_dialog_wait = lambda: GlobalWebEngine._reset_result_dialog_wait(eng)
+        eng._sample_result_esc_delay = lambda: GlobalWebEngine._sample_result_esc_delay(eng)
+
+        GlobalWebEngine._enter_result_dialog_wait(eng, 10.0)
+        # t=10.10 & 10.20 连续两帧检出弹窗，设置拟人延迟 due
+        GlobalWebEngine._tick_remote_result_dialog(eng, frame_popup, 10.10)
+        GlobalWebEngine._tick_remote_result_dialog(eng, frame_popup, 10.20)
+        self.assertGreaterEqual(eng._result_esc_due - 10.20, 1.14)
+        self.assertLessEqual(eng._result_esc_due - 10.20, 1.86)
+        self.assertEqual(eng.remote_client.taps, [], "未到拟人延迟前不得提前按 ESC")
+
+        # t=11.00 尚未到期，不按
+        GlobalWebEngine._tick_remote_result_dialog(eng, frame_popup, 11.00)
+        self.assertEqual(eng.remote_client.taps, [])
+
+        # 到期后发硬件 ESC
+        due = eng._result_esc_due
+        GlobalWebEngine._tick_remote_result_dialog(eng, frame_popup, due + 0.05)
+        self.assertEqual(len(eng.remote_client.taps), 1)
+        self.assertEqual(eng.remote_client.taps[0][0], "esc")
+        self.assertTrue(55 <= eng.remote_client.taps[0][1] <= 110)
+
+        # 弹窗消失连续 2 帧 → 自动释放接管
+        GlobalWebEngine._tick_remote_result_dialog(eng, blank, due + 0.20)
+        GlobalWebEngine._tick_remote_result_dialog(eng, blank, due + 0.35)
+        self.assertEqual(eng.stopped_reasons, ["result_dialog_closed"])
+
+    def test_assets_cursors_three_templates_hotspots(self):
+        """assets/cursors 三张指针（手掌 28x21、绿准心 38x38、小箭头 18x12）应分别命中对应智能热点。"""
+        from tools.web_gui_server import GlobalWebEngine
+
+        class _FakeMgr:
+            def get(self, k, default=None):
+                return "assets/cursors" if k == "remote_cursor_template" else default
+
+        f = self._fake("IDLE")
+        f.settings_manager = _FakeMgr()
+        tpls = GlobalWebEngine._remote_cursor_template(f)
+        self.assertEqual(len(tpls), 3)
+        ctrl = RemoteOverrideController(None, None, template=tpls)
+        by_shape = {(c["th"], c["tw"]): (c["hx"], c["hy"]) for c in ctrl._compiled_templates}
+        self.assertEqual(by_shape[(38, 38)], (19.0, 19.0))
+        self.assertEqual(by_shape[(28, 21)], (3.0, 3.0))
+        self.assertEqual(by_shape[(18, 12)], (1.0, 1.0))
+
+    def test_low_confidence_guard_and_dialog_roi_bounds_prevent_excursion(self):
+        """低置信度(conf<0.42)飘框不得把目标拽偏，且 dialog_roi 围栏严格阻止目标越出石盘框。"""
+        clock = [1.0]
+        prov = MockFrameProvider(cursor=(500.0, 300.0), width=1366, height=768)
+
+        class _Client:
+            def start(self, **kw): pass
+            def end(self, **kw): pass
+            def move_rel(self, dx, dy): pass
+
+        ctrl = RemoteOverrideController(
+            _Client(), prov, template=prov.patch,
+            hardware_latency_s=0.0, clock=lambda: clock[0], sleeper=lambda _: None,
+        )
+        ctrl._active = True
+        ctrl._reset_dual_loop_state((500.0, 300.0))
+        roi = (307.0, 115.0, 751.0, 501.0)  # x in [321, 1044], y in [129, 602]
+
+        # 1) 高置信锚定在 (500, 300)
+        ctrl.submit_target(500.0, 300.0, confidence=0.88, bounds=roi)
+        # 2) 突然来一帧 conf=0.25 飘到 (500, 180)（偏离 120px）-> 应被 0.30 阻尼拉回锚点附近
+        clock[0] += 0.03
+        ctrl.submit_target(500.0, 180.0, confidence=0.25, bounds=roi)
+        tx, ty = ctrl._target
+        self.assertGreater(ty, 250.0, f"低置信飘框不应把目标直接拽走，实际 ty={ty}")
+
+        # 3) 高置信目标尝试越出石盘外 (1200, 50) -> 严格钳制在石盘安全围栏内
+        clock[0] += 0.03
+        ctrl.submit_target(1200.0, 50.0, confidence=0.92, bounds=roi)
+        bx, by = ctrl._target
+        self.assertLessEqual(bx, 307.0 + 751.0 - 14.0 + 1e-6)
+        self.assertGreaterEqual(by, 115.0 + 14.0 - 1e-6)
 
 
 if __name__ == "__main__":

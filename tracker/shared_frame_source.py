@@ -36,7 +36,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import mmap
+from multiprocessing.shared_memory import SharedMemory
+import os
 import struct
 import threading
 import time
@@ -44,8 +47,79 @@ from dataclasses import dataclass
 
 import numpy as np
 
+LAST_OPEN_ERROR: str | None = None
+
+
+def get_last_open_error() -> str | None:
+    """返回最近一次 ``open_frame_source`` / ``open_named_mapping`` 失败的详细错误。"""
+    return LAST_OPEN_ERROR
+
+
+class _Win32ReadOnlyMapping:
+    """Windows 纯只读命名共享内存视图（``OpenFileMapping`` + ``MapViewOfFile(FILE_MAP_READ)``）。
+
+    不调用 ``CreateFileMappingW`` / ``mmap(-1, size, tagname=...)``，避免：
+      1. ``mmap(-1, 0, tagname=...)`` 的 ``WinError 87``；
+      2. ``SharedMemory(create=False)`` 内部二次调用 ``mmap(-1, size, tagname=...)``
+         申请写/创建权限导致的跨进程 ``WinError 5（拒绝访问）``。
+    严格只读，零 ``create=True``、零 ``unlink()``。
+    """
+
+    def __init__(self, name: str) -> None:
+        import _winapi
+
+        self._winapi = _winapi
+        self._p_buf = 0
+        self._raw = None
+        self.buf = None
+        self.name = name
+        self.size = 0
+
+        h_map = _winapi.OpenFileMapping(_winapi.FILE_MAP_READ, False, name)
+        try:
+            p_buf = _winapi.MapViewOfFile(h_map, _winapi.FILE_MAP_READ, 0, 0, 0)
+        finally:
+            _winapi.CloseHandle(h_map)
+        try:
+            size = int(_winapi.VirtualQuerySize(p_buf))
+            if size <= 0:
+                raise OSError(f"共享内存视图大小为 0: {name}")
+            raw = (ctypes.c_ubyte * size).from_address(p_buf)
+            mv = memoryview(raw)
+        except Exception:
+            _winapi.UnmapViewOfFile(p_buf)
+            raise
+        self._p_buf = p_buf
+        self._raw = raw
+        self.buf = mv
+        self.size = size
+
+    def close(self) -> None:
+        mv, self.buf = self.buf, None
+        if mv is not None:
+            try:
+                mv.release()
+            except Exception:
+                pass
+        self._raw = None
+        p_buf, self._p_buf = self._p_buf, 0
+        if p_buf:
+            try:
+                self._winapi.UnmapViewOfFile(p_buf)
+            except Exception:
+                pass
+
 MAGIC = 0x4D564B4C  # "LKVM"（小端）
+MAGIC_BYTES = b"LKVM"
 HEADER_SIZE_V1 = 64
+LKVM_V1_HEADER_STRUCT = struct.Struct("<4sIIIIIIIQQI12x")
+LKVM_MIN_SLOT_SIZE = 6144
+LKVM_MAX_SLOT_SIZE = 64 * 1024 * 1024
+LKVM_MAX_DATA_LEN = 35389440
+FMT_BGR = 1
+FMT_BGRA = 3
+FMT_RGB = 4
+FMT_RGBA = 5
 MAX_FRAME_DIM = 8192
 DEFAULT_SHM_NAME = "LocalKVM_Frame_v1"
 
@@ -75,6 +149,7 @@ class FrameLayout:
     slot_offset: int
     seq_policy: str  # "equal" / "even" / "none"
     has_header: bool
+    header_format: str = "legacy"  # "lkvm_v1" / "legacy" / "bare"
 
     @property
     def frame_bytes(self) -> int:
@@ -109,6 +184,51 @@ def parse_layout(
     """
     size = len(buf)
     if size >= HEADER_SIZE_V1 and _u32(buf, 0) == MAGIC:
+        # 优先识别 SKILL.md Phase 1 / maple LkvmShmWriter 标准 LKVM v1 头部（<4sIIIIIIIQQI12x）：
+        # u32 version==1 → offset 6..7 为 0（旧自定义头在 offset 6..7 写 u16 header_size=64）。
+        if _u32(buf, 4) == 1 and _u16(buf, 6) == 0:
+            (
+                _magic, _ver, slot_size, _active_slot,
+                head_w, head_h, fmt_code, data_len, _seq, _ts_ns, _writer_pid,
+            ) = LKVM_V1_HEADER_STRUCT.unpack_from(buf, 0)
+            if not (LKVM_MIN_SLOT_SIZE <= slot_size <= LKVM_MAX_SLOT_SIZE):
+                raise FrameSourceError(f"LKVM v1 槽容量非法：slot_size={slot_size}")
+            if HEADER_SIZE_V1 + 2 * slot_size > size:
+                raise FrameSourceError(
+                    f"LKVM v1 映射过小：{size} < {HEADER_SIZE_V1 + 2 * slot_size}"
+                )
+            # 写入端刚初始化（seq=0 或 w=h=0）时暂用配置尺寸占位，首帧到来后由 read() 动态更新
+            if head_w == 0 or head_h == 0:
+                eff_w = max(64, int(width))
+                eff_h = max(64, int(height))
+                eff_ch = 4 if int(channels) == 4 else 3
+            else:
+                if not (64 <= head_w <= MAX_FRAME_DIM and 64 <= head_h <= MAX_FRAME_DIM):
+                    raise FrameSourceError(f"LKVM v1 尺寸非法：{head_w}x{head_h}")
+                if fmt_code not in (FMT_BGR, FMT_BGRA, FMT_RGB, FMT_RGBA):
+                    raise FrameSourceError(f"LKVM v1 暂不支持像素格式 fmt_code={fmt_code}")
+                eff_ch = 4 if fmt_code in (FMT_BGRA, FMT_RGBA) else 3
+                expected_len = head_w * head_h * eff_ch
+                if data_len != expected_len or data_len > slot_size or data_len > LKVM_MAX_DATA_LEN:
+                    raise FrameSourceError(
+                        f"LKVM v1 负载长度不匹配：data_len={data_len}, expected={expected_len}, slot_size={slot_size}"
+                    )
+                eff_w, eff_h = head_w, head_h
+            return FrameLayout(
+                width=eff_w,
+                height=eff_h,
+                channels=eff_ch,
+                stride=eff_w * eff_ch,
+                data_offset=HEADER_SIZE_V1,
+                slot_size=slot_size,
+                slot_count=2,
+                seq_offset=32,
+                slot_offset=12,
+                seq_policy="equal",
+                has_header=True,
+                header_format="lkvm_v1",
+            )
+
         version = _u16(buf, 4)
         header_size = _u16(buf, 6) or HEADER_SIZE_V1
         head_w = _u32(buf, 8)
@@ -157,6 +277,7 @@ def parse_layout(
             slot_offset=32,
             seq_policy=policy,
             has_header=True,
+            header_format="legacy",
         )
 
     # ---- 裸帧兜底 ----
@@ -180,6 +301,7 @@ def parse_layout(
         slot_offset=0,
         seq_policy="none",
         has_header=False,
+        header_format="bare",
     )
 
 
@@ -212,6 +334,8 @@ class SharedFrameReader:
         self.max_retries = max(1, int(max_retries))
         self.tear_drops = 0
         self.frames_read = 0
+        self.writer_closed = False
+        self.writer_pid = 0
         self._fallback_seq = 0
 
     # ---- 底层 ----
@@ -235,8 +359,86 @@ class SharedFrameReader:
     def _slot(self) -> int:
         return _u32(self._buf, self.layout.slot_offset)
 
+    def _read_lkvm_v1(self) -> tuple[np.ndarray | None, int, bool]:
+        """SKILL.md Phase 1 标准 LKVM v1 防撕裂读（支持 Case A 静止 / Case B 推进 1 帧至对槽）。"""
+        buf = self._buf
+        buf_len = len(buf)
+        for _ in range(self.max_retries):
+            h1 = LKVM_V1_HEADER_STRUCT.unpack_from(buf, 0)
+            magic1, ver1, slot_size1, slot1, w1, h1_px, fmt1, dlen1, seq1, _ts1, pid1 = h1
+            if magic1 != MAGIC_BYTES or ver1 != 1:
+                self.writer_closed = True
+                return None, 0, False
+            self.writer_pid = int(pid1)
+            if pid1 == 0:
+                self.writer_closed = True
+                return None, 0, False
+            self.writer_closed = False
+            if seq1 == 0 or w1 <= 0 or h1_px <= 0 or slot1 not in (0, 1):
+                return None, 0, False
+            if fmt1 not in (FMT_BGR, FMT_BGRA, FMT_RGB, FMT_RGBA):
+                return None, 0, False
+            ch = 4 if fmt1 in (FMT_BGRA, FMT_RGBA) else 3
+            expected = w1 * h1_px * ch
+            offset = HEADER_SIZE_V1 + slot1 * slot_size1
+            if dlen1 != expected or dlen1 > slot_size1 or offset + dlen1 > buf_len:
+                continue
+
+            raw = np.ndarray(
+                (h1_px, w1, ch),
+                dtype=np.uint8,
+                buffer=buf,
+                offset=offset,
+            ).copy()
+
+            h2 = LKVM_V1_HEADER_STRUCT.unpack_from(buf, 0)
+            magic2, ver2, slot_size2, slot2, w2, h2_px, fmt2, dlen2, seq2, _ts2, pid2 = h2
+            if magic2 != MAGIC_BYTES or ver2 != 1 or pid2 == 0:
+                self.writer_closed = True
+                return None, 0, False
+            same_geom = (
+                slot_size2 == slot_size1
+                and w2 == w1
+                and h2_px == h1_px
+                and fmt2 == fmt1
+                and dlen2 == dlen1
+            )
+            case_a = same_geom and seq2 == seq1 and slot2 == slot1
+            case_b = same_geom and seq2 == seq1 + 1 and slot2 == (1 - slot1)
+            if case_a or case_b:
+                if fmt1 == FMT_BGRA:
+                    frame = np.ascontiguousarray(raw[:, :, :3])
+                elif fmt1 == FMT_RGB:
+                    frame = np.ascontiguousarray(raw[:, :, ::-1])
+                elif fmt1 == FMT_RGBA:
+                    frame = np.ascontiguousarray(raw[:, :, 2::-1])
+                else:
+                    frame = raw
+                if (self.layout.width, self.layout.height, self.layout.channels) != (w1, h1_px, ch):
+                    self.layout = FrameLayout(
+                        width=w1,
+                        height=h1_px,
+                        channels=ch,
+                        stride=w1 * ch,
+                        data_offset=HEADER_SIZE_V1,
+                        slot_size=slot_size1,
+                        slot_count=2,
+                        seq_offset=32,
+                        slot_offset=12,
+                        seq_policy="equal",
+                        has_header=True,
+                        header_format="lkvm_v1",
+                    )
+                self.frames_read += 1
+                return frame, int(seq1), False
+
+        self.tear_drops += 1
+        return None, 0, True
+
     # ---- 对外 ----
     def read(self) -> tuple[np.ndarray | None, int, bool]:
+        if self.layout.header_format == "lkvm_v1":
+            return self._read_lkvm_v1()
         if not self.layout.has_header or self.seq_policy == "none":
             frame = self._slice(self.layout.data_offset)
             self._fallback_seq += 1
@@ -263,23 +465,31 @@ class SharedFrameReader:
         return None, 0, True
 
 
-def open_named_mapping(name: str = DEFAULT_SHM_NAME) -> mmap.mmap:
-    """打开已存在的命名共享内存（只读）。
+def open_named_mapping(name: str = DEFAULT_SHM_NAME):
+    """打开已存在的命名共享内存（严格只读附着，绝不 ``create=True`` 或 ``unlink``）。
 
-    Python 的 ``mmap(-1, 0, tagname=...)`` 在 Windows 上等价于
-    ``CreateFileMapping(INVALID_HANDLE_VALUE, ..., 0, name)``：名字已存在时打开它，
-    length=0 表示沿用现有大小。名字不存在会抛 ``OSError``。
+    Windows 优先走纯只读 ``OpenFileMapping(FILE_MAP_READ)`` + ``MapViewOfFile(FILE_MAP_READ)``，
+    彻底规避 ``mmap(-1, 0)`` 的 ``WinError 87`` 以及 ``SharedMemory(create=False)`` 内部
+    ``mmap(-1, size)`` 触发的跨进程 ``WinError 5``。
     """
+    global LAST_OPEN_ERROR
     errors: list[str] = []
     for variant in _NAME_VARIANTS:
         tag = variant.format(name=name)
         try:
-            return mmap.mmap(-1, 0, tagname=tag, access=mmap.ACCESS_READ)
-        except (OSError, ValueError) as exc:  # 名字不存在 / 平台不支持
+            if os.name == "nt":
+                mapping = _Win32ReadOnlyMapping(tag)
+            else:
+                mapping = SharedMemory(name=tag, create=False)
+            LAST_OPEN_ERROR = None
+            return mapping
+        except (FileNotFoundError, PermissionError, OSError, ValueError) as exc:
             errors.append(f"{tag}: {exc}")
-    raise FrameSourceError(
+    msg = (
         "无法打开共享内存 " + name + "（已尝试 " + ", ".join(_NAME_VARIANTS) + "）：" + "; ".join(errors)
     )
+    LAST_OPEN_ERROR = msg
+    raise FrameSourceError(msg)
 
 
 class LocalKVMSharedFrameSource:
@@ -320,19 +530,21 @@ class LocalKVMSharedFrameSource:
         self.running = True
 
         self._lock = threading.Lock()
-        self._mm: mmap.mmap | None = None
+        self._shm: SharedMemory | None = None
         self._reader: SharedFrameReader | None = None
         self._last_open_error: str | None = None
         self._open_deadline = time.perf_counter() + max(0.0, open_retry_s)
+        self._next_reopen_at = 0.0
         self._next_emit = 0.0
         self._open(raise_if_missing=False)
 
     # ---- 打开 ----
     def _open(self, raise_if_missing: bool = True) -> bool:
+        shm = None
         try:
-            mm = open_named_mapping(self.name)
+            shm = open_named_mapping(self.name)
             reader = SharedFrameReader(
-                mm,
+                shm.buf,
                 width=self.width,
                 height=self.height,
                 channels=self.channels,
@@ -340,16 +552,35 @@ class LocalKVMSharedFrameSource:
                 max_retries=self.max_retries,
             )
         except FrameSourceError as exc:
+            if shm is not None:
+                try:
+                    shm.close()
+                except Exception:
+                    pass
             self._last_open_error = str(exc)
             if raise_if_missing:
                 raise
             return False
         with self._lock:
-            self._mm = mm
+            self._shm = shm
             self._reader = reader
         self._last_open_error = None
         self.capture_mode = f"LocalKVM-SHM[{reader.layout.width}x{reader.layout.height}]"
         return True
+
+    def _drop_handle(self) -> None:
+        with self._lock:
+            reader, shm = self._reader, self._shm
+            self._reader = None
+            self._shm = None
+        if reader is not None:
+            reader._buf = None
+            del reader
+        if shm is not None:
+            try:
+                shm.close()
+            except (BufferError, OSError):
+                pass
 
     @property
     def available(self) -> bool:
@@ -369,6 +600,8 @@ class LocalKVMSharedFrameSource:
             "frames_read": reader.frames_read if reader else 0,
             "tear_drops": reader.tear_drops if reader else 0,
             "tear_guard": reader.layout.tear_guard if reader else "none",
+            "header_format": reader.layout.header_format if reader else None,
+            "writer_pid": reader.writer_pid if reader else 0,
             "layout": (
                 {
                     "width": reader.layout.width,
@@ -388,13 +621,22 @@ class LocalKVMSharedFrameSource:
     def _pump(self) -> tuple[np.ndarray | None, int]:
         reader = self._reader
         if reader is None:
-            if time.perf_counter() < self._open_deadline:
+            now = time.perf_counter()
+            if now >= self._next_reopen_at:
+                self._next_reopen_at = now + 0.5
                 self._open(raise_if_missing=False)
                 reader = self._reader
             if reader is None:
                 return None, 0
         frame, seq, torn = reader.read()
+        if reader.writer_closed:
+            # 写入端已优雅退出（writer_pid=0），释放旧句柄以便对端重启后自动重连
+            self._last_open_error = "写入端已关闭（writer_pid=0），等待重连"
+            self._drop_handle()
+            self._next_reopen_at = time.perf_counter() + 0.5
+            return None, 0
         if frame is not None:
+            self.capture_mode = f"LocalKVM-SHM[{frame.shape[1]}x{frame.shape[0]}]"
             with self._lock:
                 self.latest_frame = frame
                 self.frame_id = int(seq) if seq else self.frame_id + 1
@@ -428,17 +670,7 @@ class LocalKVMSharedFrameSource:
 
     def close(self) -> None:
         self.running = False
-        with self._lock:
-            reader, mm = self._reader, self._mm
-            self._reader = None
-            self._mm = None
-        if mm is not None:
-            try:
-                mm.close()
-            except (BufferError, OSError):
-                # 仍有 ndarray 引用时 mmap 关不掉；进程退出会回收，这里不强行处理。
-                pass
-        del reader
+        self._drop_handle()
 
     def __enter__(self) -> "LocalKVMSharedFrameSource":
         return self
@@ -465,6 +697,7 @@ def open_frame_source(settings, hwnd: int = 0, target_fps: float = 60.0):
 
     remote = bool(_cfg("remote_override_enabled", False))
     if remote:
+        global LAST_OPEN_ERROR
         source = LocalKVMSharedFrameSource(
             name=str(_cfg("remote_shm_name", DEFAULT_SHM_NAME)),
             width=int(_cfg("remote_frame_width", 1366)),
@@ -473,7 +706,9 @@ def open_frame_source(settings, hwnd: int = 0, target_fps: float = 60.0):
             target_fps=target_fps,
         )
         if source.available:
+            LAST_OPEN_ERROR = None
             return source
+        LAST_OPEN_ERROR = source.last_error
         source.close()
         # 双机模式的硬约束：共享内存打不开就直接报错，绝不回退本地窗口抓屏。
         # 用户要求全程不抓本机游戏窗口；此时即使 hwnd > 0，那也是上次残留的窗口。

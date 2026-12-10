@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "profile_type": "pursuit_tracking",
+  "created_at": "2026-12-10T12:48:00+08:00",
+  "source_files": [
+    "rec_20261202_200844.jsonl",
+    "rec_20261202_200909.jsonl",
+    "rec_20261202_200938.jsonl",
+    "rec_20261202_201005.jsonl",
+    "rec_20261202_201029.jsonl",
+    "rec_20261202_201053.jsonl"
+  ],
+  "total_duration_s": 88.4,
+  "total_events": 6341,
+  "measured_fingerprints": {
+    "event_dt_ms": {"p10": 3.93, "p50": 7.94, "p90": 20.29, "mean": 13.96},
+    "step_per_10ms_px": {"p50": 0.50, "p90": 1.76, "p99": 11.03, "max": 22.7},
+    "active_speed_px_s": {"p10": 37.4, "p50": 82.8, "p75": 127.5, "p90": 191.4, "p99": 1685.8},
+    "active_acc_px_s2": {"p50": 926, "p90": 2491, "p99": 65317},
+    "submovement_interval_s": {"p10": 0.160, "p25": 0.250, "p50": 0.440, "p75": 0.770, "p90": 1.080, "mean": 0.572},
+    "micro_pause_ms": {"p25": 70, "p50": 145, "p75": 288, "p90": 451}
+  },
+  "calibrated_remote_params": {
+    "remote_human_pursuit_enabled": true,
+    "remote_human_aim_drift_px": 11.0,
+    "remote_human_reversal_lag_s": 0.085,
+    "remote_human_cadence_jitter": 0.16,
+    "submovement_period_range_s": [0.32, 0.72],
+    "kp_pulse_range": [0.80, 1.16],
+    "max_micro_step_cnt": 10
+  }
+}

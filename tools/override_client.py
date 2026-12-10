@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import select
 import socket
 import threading
 import time
@@ -77,6 +78,7 @@ class OverrideClient:
         send_timeout: float = 1.0,
         auto_reconnect: bool = True,
         history_size: int = 256,
+        noreply: bool = False,
     ) -> None:
         self.host = str(host)
         self.port = int(port)
@@ -86,6 +88,7 @@ class OverrideClient:
         self.send_timeout = float(send_timeout)
         self.auto_reconnect = bool(auto_reconnect)
         self.history_size = max(16, int(history_size))
+        self.noreply = bool(noreply)
 
         self._sock: socket.socket | None = None
         self._lock = threading.RLock()
@@ -103,6 +106,7 @@ class OverrideClient:
             "move_rel": 0,
             "mouse_button": 0,
             "click": 0,
+            "key_tap": 0,
             "end": 0,
             "errors": 0,
             "reconnects": 0,
@@ -163,10 +167,33 @@ class OverrideClient:
         if len(self.sent_ops) > self.history_size:
             del self.sent_ops[: len(self.sent_ops) - self.history_size]
 
+    def _drain_replies_locked(self) -> None:
+        """非阻塞抽干对端 NDJSON 回包，防止高频 move_rel 写满 TCP 接收缓冲导致服务端 sendall 阻塞。"""
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            for _ in range(16):
+                rlist, _, _ = select.select([sock], [], [], 0.0)
+                if not rlist:
+                    break
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise OverrideDisconnected("对端已关闭接管通道")
+        except OverrideDisconnected:
+            raise
+        except OSError:
+            pass
+
     def _write_locked(self, payload: dict) -> None:
         if self._sock is None:
             raise OverrideDisconnected("接管通道未连接")
-        data = self._encode(payload)
+        self._drain_replies_locked()
+        wire = payload
+        if self.noreply and "noreply" not in payload:
+            wire = dict(payload)
+            wire["noreply"] = True
+        data = self._encode(wire)
         try:
             self._sock.sendall(data)
         except OSError as exc:
@@ -265,6 +292,17 @@ class OverrideClient:
         payload = {"op": "click", "button": button}
         self._send(payload)
         self.counters["click"] += 1
+        return payload
+
+    def key_tap(self, key: str = "esc", *, hold_ms: int = 75) -> dict:
+        """通过双机接管通道发送一次硬件键盘点按（如测谎结算弹窗按 ESC 关闭）。"""
+        k = str(key or "").strip().lower()
+        if not k or len(k) > 16 or not all(ch.isalnum() or ch == "_" for ch in k):
+            raise ValueError(f"不支持的按键：{key!r}")
+        hms = max(20, min(500, int(round(hold_ms))))
+        payload = {"op": "key_tap", "key": k, "hold_ms": hms}
+        self._send(payload)
+        self.counters["key_tap"] += 1
         return payload
 
     def end(self, reason: str | None = None) -> bool:

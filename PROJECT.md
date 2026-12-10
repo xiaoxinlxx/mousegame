@@ -43,6 +43,7 @@
   - 五项被证伪的抖动假设（paced 速率平滑、前馈用滤波速度、终点平滑、前馈距离门限、提高重规划门限）均已撤销并记录在 D-019；新增 `tests/test_bezier_settle.py`（6 项）。
 
 - 双机硬件模式（D-055）：新增 `tracker/shared_frame_source.py`（`LocalKVM_Frame_v1` 共享内存取图，带头/裸帧布局自适应、seq 前后校验防撕裂、双缓冲槽切换）、`tools/override_client.py`（`127.0.0.1:24910` NDJSON，`start`/`heartbeat`/`move_rel`/`mouse_button`/`click`/`end`，心跳续租、断线补 start、end 幂等且先补 up）、`tools/remote_override.py`（模板 0.85 + 微动帧差定位、阻尼闭环 `move_to`、截断高斯偏移 + 60~120 ms 驻留的 `click_at`）。`SettingsManager` 加 15 个 `remote_*` 键（默认关）；`MouseFollower` 在双机模式下不调用任何本地 Win32 鼠标 API；`web_gui_server` 用 `open_frame_source()` 取图并在 ACTIVE 时交给远程控制器。新增 16 + 32 项测试（含端到端真 TCP）。**本地模式行为与既有配置默认值均未改变。**
+- 背景相位对齐 3 通道时序灰度图 + 单类 YOLO11n（D-056，opt-in）：新增 `tracker/temporal_assembler.py`、`tracker/temporal_yolo_tracker.py`、`tools/build_temporal_dataset.py`、`tools/train_temporal_yolo.py`、`tools/bench_temporal_vs_legacy.py` 与 5 项单测；训练产出本地权重 `models/lie_yolo11n_temporal.pt`（5.49 MB / 2.60M 参数，`mAP50=0.994`），网页选择该 `.pt` 或设 `MINIGAME_TRACKER=temporal-yolo11n` 自动启用，既有 `lie_yolo11s.pt` 与 `YoloMotionTracker` 零修改。
 
 ## 验收标准
 ### 已明确

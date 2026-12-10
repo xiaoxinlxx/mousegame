@@ -1,26 +1,30 @@
-"""双机模式的远程视觉闭环控制器。
+"""双机模式的远程视觉闭环控制器（100 Hz 连续微步平滑输出 + Smith 预估器视觉闭环）。
 
-链路：共享内存取帧 → 视觉找光标 → 相对位移闭环 → 视觉复核 → 点击。
-全程只用 ``move_rel`` / ``mouse_button`` 走接管通道，**不调用任何本地 Win32
-鼠标合成 API，也不抓本地窗口**。
+链路：共享内存取帧 → 异步视觉多模板定位（Smith 延迟对齐纠偏）→ 100 Hz 连续速度微步输出 → 24910 NDJSON → ESP32 硬件 HID。
+全程只用 ``move_rel`` / ``mouse_button`` 走接管通道，**不调用任何本地 Win32 鼠标合成 API，也不抓本地窗口**。
 
-三个设计要点：
-
-1. **光标位置只能靠看**。远端光标不在本机坐标系里，``GetCursorPos`` 毫无意义，
-   所以用「游戏指针模板匹配」定位；模板缺失或多候选时发一次 ``move_rel(24, 18)``，
-   用前后两帧的帧差找「动了的那个小块」——动画干扰用「位移范围 + 面积/形状」
-   两道约束排掉。
-2. **闭环而不是开环**。每发一步相对位移，都等一帧新画面重新测光标位置再算下一步，
-   所以远端指针加速、丢步、限幅都能被自动吸收。步长按阻尼系数 0.65~0.8 收缩、
-   单步封顶 80 px，天然形成「先快后慢」。
-3. **拟人在法线方向**。中远距离沿法线叠一点正态抖动（临近目标按距离衰减到 0），
-   避免机械直线；点击前对目标叠 ±3~5 px 截断高斯偏移，按下后随机驻留 60~120 ms。
+核心设计（彻底解决双机 16Hz 大步跳停与 80ms 硬件延迟引起的来回过冲晃动）：
+1. **双环解耦（内环 100 Hz 丝滑输出 + 外环 ~18 Hz 视觉闭环）**：
+   - 内环每 ~10 ms 发 1 记 `1~10 count` 连续微步（带小数余量累积与加速度限幅），视觉上如真人手腕
+     连续滑动，同时把所有 HID 包锁死在 Windows 指针曲线的线性小步区，杜绝大步 EPP 暴冲；
+   - 外环异步读 `LocalKVM_Frame_v1` 做多模板定位，用 **Smith 预估器** 将观测光标 `obs(t)` 与
+     `t - hardware_latency_s`（实机实测 ~80 ms）前的预测位置做差，从控制原理上消除硬件延迟振荡。
+2. **低频拟人弧线 + 滞回伴行带**：
+   - 取消逐拍白噪声左右乱抽，改为 0.45~0.70 s 慢变同侧浅弧（接近目标自动衰减归零）；
+   - 目标误差进入 `hold_enter_px`（默认 10 px）滞回带后以目标平滑速度匀速伴行，杜绝原地高频微抖。
+3. **多指针模板与智能热点**：
+   - 支持单模板或模板列表（普通 3 通道 BGR 与 4 通道 BGRA 透明掩码混合）；
+   - 对称方形准心（如 38×38 `Mobile_cursor_17.png`）自动取中心热点，非对称手掌/箭头取指尖热点。
 """
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Sequence
+import ctypes
 import math
 import random
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -29,21 +33,66 @@ import cv2
 import numpy as np
 
 # ---- 可调默认值（都能被配置覆盖）----
-DEFAULT_LOCATE_CONF = 0.85
+DEFAULT_LOCATE_CONF = 0.78
 DEFAULT_DAMPING = 0.72
-DEFAULT_MAX_STEP_PX = 80.0
-DEFAULT_SETTLE_PX = 3.0
+DEFAULT_MAX_STEP_PX = 90.0
+DEFAULT_SETTLE_PX = 5.0
 DEFAULT_MAX_ITERS = 24
 DEFAULT_JITTER_PX = 2.2
 DEFAULT_JITTER_MIN_DIST = 24.0
 DEFAULT_JITTER_FULL_DIST = 160.0
-DEFAULT_ROI_PAD_PX = 96
+DEFAULT_ROI_PAD_PX = 128
 DEFAULT_CLICK_OFFSET_MAX = 4.0
 DEFAULT_DWELL_MS = (60.0, 120.0)
 DEFAULT_PROBE_STEP = (24, 18)
 DEFAULT_MOTION_MIN_AREA = 6
 DEFAULT_MOTION_MAX_AREA_RATIO = 0.05
-DEFAULT_FRAME_TIMEOUT_S = 0.08
+DEFAULT_MOTION_NO_TPL_MAX_AREA = 2500.0
+DEFAULT_MOTION_NO_TPL_MAX_SIDE = 64.0
+DEFAULT_FRAME_TIMEOUT_S = 0.06
+DEFAULT_GAIN_MIN = 0.35
+DEFAULT_GAIN_MAX = 4.5
+DEFAULT_GAIN_EMA = 0.25
+DEFAULT_FEEDFORWARD_MAX_PX = 18.0
+DEFAULT_MAX_TARGET_SPEED_PX_S = 600.0
+
+# ---- 双环连续微步默认值（临界阻尼丝滑抗抖 + 100ms Smith 延迟精确对齐）----
+DEFAULT_OUTPUT_HZ = 100.0
+DEFAULT_VISION_PERIOD_S = 0.025
+DEFAULT_HARDWARE_LATENCY_S = 0.100
+DEFAULT_KP = 7.6
+DEFAULT_VEL_TAU_S = 0.036
+DEFAULT_MAX_SPEED_PX_S = 950.0
+DEFAULT_MAX_MICRO_STEP_CNT = 10
+DEFAULT_DRIFT_CORR_GAIN = 0.30
+DEFAULT_HOLD_ENTER_PX = 8.0
+DEFAULT_HOLD_EXIT_PX = 14.0
+DEFAULT_TARGET_SMOOTH_S = 0.034
+DEFAULT_ARC_MAX_RATIO = 0.025
+
+# ---- 真人连续跟靶拟人默认值（过阻尼零画圈 + 折返滞后冷却防连环锁死）----
+DEFAULT_HUMAN_PURSUIT_ENABLED = True
+DEFAULT_HUMAN_AIM_DRIFT_PX = 5.0
+DEFAULT_HUMAN_REVERSAL_LAG_S = 0.055
+DEFAULT_HUMAN_CADENCE_JITTER = 0.16
+
+
+def _winmm_begin_period(ms: int = 1) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return int(ctypes.windll.winmm.timeBeginPeriod(int(ms))) == 0
+    except Exception:
+        return False
+
+
+def _winmm_end_period(ms: int = 1) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.winmm.timeEndPeriod(int(ms))
+    except Exception:
+        pass
 
 
 @dataclass
@@ -74,17 +123,13 @@ class MoveStats:
 
 
 class RemoteOverrideController:
-    """远程接管控制器：定位、闭环移动、拟人点击。
-
-    ``frame_provider`` 需提供 ``wait_new_frame(last_id, timeout) -> (frame, minimized, id)``，
-    与 ``ThreadedWindowCapture`` / ``LocalKVMSharedFrameSource`` 接口一致。
-    """
+    """远程接管控制器：异步多模板视觉闭环（Smith 预估器）+ 100 Hz 连续微步平滑输出。"""
 
     def __init__(
         self,
         client,
         frame_provider,
-        template: np.ndarray | None = None,
+        template: np.ndarray | Sequence[np.ndarray] | None = None,
         *,
         locate_conf: float = DEFAULT_LOCATE_CONF,
         damping: float = DEFAULT_DAMPING,
@@ -99,13 +144,40 @@ class RemoteOverrideController:
         dwell_ms: tuple[float, float] = DEFAULT_DWELL_MS,
         probe_step: tuple[int, int] = DEFAULT_PROBE_STEP,
         frame_timeout: float = DEFAULT_FRAME_TIMEOUT_S,
+        settle_delay_s: float = 0.0,
+        initial_gain: float = 1.0,
+        adaptive_gain: bool = True,
+        feedforward_lead_s: float = 0.040,
+        hotspot: tuple[float, float] | None = None,
+        # ---- 双环连续微步与 Smith 预估器参数 ----
+        output_hz: float = DEFAULT_OUTPUT_HZ,
+        vision_period_s: float = DEFAULT_VISION_PERIOD_S,
+        hardware_latency_s: float | None = None,
+        kp: float = DEFAULT_KP,
+        vel_tau_s: float = DEFAULT_VEL_TAU_S,
+        max_speed_px_s: float = DEFAULT_MAX_SPEED_PX_S,
+        max_micro_step_cnt: int = DEFAULT_MAX_MICRO_STEP_CNT,
+        drift_corr_gain: float = DEFAULT_DRIFT_CORR_GAIN,
+        hold_enter_px: float = DEFAULT_HOLD_ENTER_PX,
+        hold_exit_px: float = DEFAULT_HOLD_EXIT_PX,
+        target_smooth_s: float = DEFAULT_TARGET_SMOOTH_S,
+        arc_max_ratio: float = DEFAULT_ARC_MAX_RATIO,
+        # ---- 真人连续跟靶拟人参数 ----
+        human_pursuit_enabled: bool = DEFAULT_HUMAN_PURSUIT_ENABLED,
+        human_aim_drift_px: float = DEFAULT_HUMAN_AIM_DRIFT_PX,
+        human_reversal_lag_s: float = DEFAULT_HUMAN_REVERSAL_LAG_S,
+        human_cadence_jitter: float = DEFAULT_HUMAN_CADENCE_JITTER,
         rng: random.Random | None = None,
         clock=time.perf_counter,
         sleeper=time.sleep,
     ) -> None:
         self.client = client
         self.frame_provider = frame_provider
-        self.template = template
+        self.templates: list[np.ndarray] = []
+        self._compiled_templates: list[dict] = []
+        self._hotspot = (float(hotspot[0]), float(hotspot[1])) if hotspot is not None else None
+        self._set_templates(template)
+
         self.locate_conf = float(locate_conf)
         self.damping = min(0.95, max(0.1, float(damping)))
         self.max_step_px = float(max_step_px)
@@ -119,6 +191,36 @@ class RemoteOverrideController:
         self.dwell_ms = (float(dwell_ms[0]), float(dwell_ms[1]))
         self.probe_step = (int(probe_step[0]), int(probe_step[1]))
         self.frame_timeout = float(frame_timeout)
+        self.settle_delay_s = max(0.0, float(settle_delay_s))
+
+        g0 = max(DEFAULT_GAIN_MIN, min(DEFAULT_GAIN_MAX, float(initial_gain)))
+        self._gain_x = g0
+        self._gain_y = g0
+        self.adaptive_gain = bool(adaptive_gain)
+        self.feedforward_lead_s = max(0.0, float(feedforward_lead_s))
+
+        # 双环参数
+        self.output_hz = max(20.0, min(250.0, float(output_hz)))
+        self.vision_period_s = max(0.010, float(vision_period_s))
+        # 未显式传 hardware_latency_s 时沿用 settle_delay_s（离线单测 0~5ms，实机 80ms）
+        self.hardware_latency_s = max(
+            0.0,
+            float(settle_delay_s if hardware_latency_s is None else hardware_latency_s),
+        )
+        self.kp = max(1.0, min(20.0, float(kp)))
+        self.vel_tau_s = max(0.008, min(0.15, float(vel_tau_s)))
+        self.max_speed_px_s = max(150.0, float(max_speed_px_s))
+        self.max_micro_step_cnt = max(2, min(40, int(max_micro_step_cnt)))
+        self.drift_corr_gain = max(0.05, min(0.95, float(drift_corr_gain)))
+        self.hold_enter_px = max(0.0, float(hold_enter_px))
+        self.hold_exit_px = max(self.hold_enter_px + 2.0, float(hold_exit_px))
+        self.target_smooth_s = max(0.0, float(target_smooth_s))
+        self.arc_max_ratio = max(0.0, min(0.15, float(arc_max_ratio)))
+        self.human_pursuit_enabled = bool(human_pursuit_enabled)
+        self.human_aim_drift_px = max(0.0, min(28.0, float(human_aim_drift_px)))
+        self.human_reversal_lag_s = max(0.0, min(0.25, float(human_reversal_lag_s)))
+        self.human_cadence_jitter = max(0.0, min(0.45, float(human_cadence_jitter)))
+
         self.rng = rng or random.Random()
         self._clock = clock
         self._sleep = sleeper
@@ -126,6 +228,7 @@ class RemoteOverrideController:
         self._last_frame_id = -1
         self._last_frame: np.ndarray | None = None
         self._frame_lock = threading.Lock()
+        self._frame_size: tuple[int, int] = (1366, 768)
 
         self.cursor: tuple[float, float] | None = None
         self.stats = {
@@ -138,19 +241,183 @@ class RemoteOverrideController:
             "settle_fail": 0,
             "frames_waited": 0,
             "last_err": None,
+            "last_drift_px": None,
+            "gain_x": round(g0, 3),
+            "gain_y": round(g0, 3),
+            "output_hz": round(self.output_hz, 1),
         }
 
-        # 跟随线程
+        # ---- 双环状态（全部由 self._lock 保护）----
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._thread: threading.Thread | None = None  # 内环 100Hz 运动线程
+        self._vision_thread: threading.Thread | None = None  # 外环视觉闭环线程
         self._active = False
+
+        # 目标滤波状态（α-β 滤波器 + 低置信保护 + 石盘安全围栏）
         self._target: tuple[float, float] | None = None
+        self._smooth_target: tuple[float, float] | None = None
+        self._high_conf_anchor: tuple[float, float] | None = None
+        self._target_bounds: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1)
+        self._target_vel: tuple[float, float] = (0.0, 0.0)
+        self._target_ts: float = 0.0
         self._target_seq = 0
         self._want_click = False
         self._clicked_seq = -1
-        self._last_move: MoveStats | None = None
+
+        # 虚拟连续光标 + 小数累积 + Smith 预估历史
+        self._est_pos: list[float] | None = None
+        self._est_vel: list[float] = [0.0, 0.0]
+        self._rem_cnt: list[float] = [0.0, 0.0]
+        self._cum_cnt: list[int] = [0, 0]
+        # 条目：(t, est_x, est_y, cum_x, cum_y)
+        self._est_history: deque[tuple[float, float, float, int, int]] = deque(maxlen=128)
+        # 增益窗口锚点：(t_obs, obs_x, obs_y, delayed_cum_x, delayed_cum_y)
+        self._gain_ref: tuple[float, float, float, float, float] | None = None
+        self._in_hold: bool = False
+
+        # 低频慢变拟人弧度状态
+        self._arc_target: float = 0.0
+        self._arc_cur: float = 0.0
+        self._arc_next_ts: float = 0.0
+
+        # 真人连续跟靶生理状态（内圈低频漫游、子运动节律呼吸增益、折返生理反应滞后）
+        self._drift_target: list[float] = [0.0, 0.0]
+        self._drift_cur: list[float] = [0.0, 0.0]
+        self._drift_next_ts: float = 0.0
+        self._pulse_target: float = 1.0
+        self._pulse_cur: float = 1.0
+        self._pulse_next_ts: float = 0.0
+        self._vel_ref_dir: tuple[float, float] = (0.0, 0.0)
+        self._reversal_until: float = 0.0
+        self._reversal_cooldown_until: float = 0.0
+
+        # 遥测时间戳（供 session 日志回写光标观测延迟与发包时序）
+        self._last_obs_ts: float | None = None
+        self._last_move_ts: float | None = None
+
+        self._consec_locate_fail: int = 0
+        self._last_home_ts: float = 0.0
+        self._homing_in_progress: bool = False
+
+    # ------------------------------------------------------------------ 模板管理
+    @property
+    def template(self) -> np.ndarray | None:
+        """向后兼容的单模板视图（返回首个有效模板，无模板时为 None）。"""
+        return self.templates[0] if self.templates else None
+
+    @template.setter
+    def template(self, value: np.ndarray | Sequence[np.ndarray] | None) -> None:
+        self._set_templates(value)
+
+    @staticmethod
+    def _normalize_templates(
+        template: np.ndarray | Sequence[np.ndarray] | None,
+    ) -> list[np.ndarray]:
+        if template is None:
+            return []
+        if isinstance(template, np.ndarray):
+            return [template] if template.size > 0 and template.ndim in (2, 3) else []
+        if isinstance(template, Sequence) and not isinstance(template, (str, bytes, bytearray)):
+            out: list[np.ndarray] = []
+            for item in template:
+                if item is None:
+                    continue
+                arr = np.asarray(item)
+                if arr.size > 0 and arr.ndim in (2, 3):
+                    out.append(arr)
+            return out
+        arr = np.asarray(template)
+        return [arr] if arr.size > 0 and arr.ndim in (2, 3) else []
+
+    def _compile_template(self, arr: np.ndarray, *, apply_hotspot: bool) -> dict | None:
+        if arr.size == 0 or arr.ndim not in (2, 3):
+            return None
+        th, tw = arr.shape[:2]
+        if th <= 0 or tw <= 0:
+            return None
+        mask: np.ndarray | None = None
+        use_gray = False
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            bgr = np.ascontiguousarray(arr[:, :, :3])
+            alpha = arr[:, :, 3]
+            if bool(np.any(alpha <= 127)):
+                tpl_m = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                mask = np.ascontiguousarray(np.where(alpha > 127, 255, 0).astype(np.uint8))
+                use_gray = True
+            else:
+                tpl_m = bgr
+        elif arr.ndim == 3 and arr.shape[2] == 3:
+            tpl_m = np.ascontiguousarray(arr)
+        elif arr.ndim == 2:
+            tpl_m = np.ascontiguousarray(arr)
+            use_gray = True
+        else:
+            return None
+
+        # 智能热点：对称方形准心（如 38x38 Mobile_cursor_17.png）始终取中心；
+        # 非对称指向指针（如 28x21 手掌取 (3,3)、18x12 系统小箭头 Mobile_cursor_2.png 取 (1,1)）
+        is_square_reticle = abs(tw - th) <= 2
+        if apply_hotspot and self._hotspot is not None:
+            if len(self.templates) <= 1 or (mask is not None and not is_square_reticle):
+                hx, hy = self._hotspot
+            else:
+                hx, hy = tw / 2.0, th / 2.0
+        elif apply_hotspot and mask is not None and not is_square_reticle:
+            if max(tw, th) <= 20:
+                hx, hy = 1.0, 1.0
+            else:
+                hx, hy = 3.0, 3.0
+        else:
+            hx, hy = tw / 2.0, th / 2.0
+
+        return {
+            "raw": arr,
+            "tpl_m": tpl_m,
+            "mask": mask,
+            "use_gray": use_gray,
+            "tw": tw,
+            "th": th,
+            "hx": float(hx),
+            "hy": float(hy),
+        }
+
+    def _set_templates(self, template: np.ndarray | Sequence[np.ndarray] | None) -> None:
+        raw_list = self._normalize_templates(template)
+        self.templates = raw_list
+        compiled: list[dict] = []
+        for arr in raw_list:
+            entry = self._compile_template(arr, apply_hotspot=True)
+            if entry is not None:
+                compiled.append(entry)
+        self._compiled_templates = compiled
+        self.templates = [c["raw"] for c in compiled]
+
+    # ------------------------------------------------------------------ 增益与换算
+    def _update_gain(self, sent_dx: float, sent_dy: float, real_dx: float, real_dy: float) -> None:
+        """在线估计远端每 HID count 对应的真实像素位移（用于 move_to 及窗口化双环）。"""
+        if not self.adaptive_gain:
+            return
+        if abs(sent_dx) >= 3.0 and real_dx * sent_dx > 0.0:
+            gx = real_dx / float(sent_dx)
+            if DEFAULT_GAIN_MIN <= gx <= DEFAULT_GAIN_MAX:
+                self._gain_x = (1.0 - DEFAULT_GAIN_EMA) * self._gain_x + DEFAULT_GAIN_EMA * gx
+                self.stats["gain_x"] = round(self._gain_x, 3)
+        if abs(sent_dy) >= 3.0 and real_dy * sent_dy > 0.0:
+            gy = real_dy / float(sent_dy)
+            if DEFAULT_GAIN_MIN <= gy <= DEFAULT_GAIN_MAX:
+                self._gain_y = (1.0 - DEFAULT_GAIN_EMA) * self._gain_y + DEFAULT_GAIN_EMA * gy
+                self.stats["gain_y"] = round(self._gain_y, 3)
+
+    def _px_to_hid_step(self, dx_px: float, dy_px: float, ex: float, ey: float) -> tuple[int, int]:
+        """将目标像素步长按在线增益换算为 HID 相对计数，并避免零步长卡死。"""
+        ix = int(round(dx_px / self._gain_x))
+        iy = int(round(dy_px / self._gain_y))
+        if ix == 0 and iy == 0:
+            ix = 1 if ex > 0 else (-1 if ex < 0 else 0)
+            iy = 1 if ey > 0 else (-1 if ey < 0 else 0)
+        return ix, iy
 
     # ------------------------------------------------------------------ 帧
     def _wait_frame(self, timeout: float | None = None):
@@ -166,6 +433,7 @@ class RemoteOverrideController:
             with self._frame_lock:
                 self._last_frame = frame
                 self._last_frame_id = fid
+                self._frame_size = (int(frame.shape[1]), int(frame.shape[0]))
             self.stats["frames_waited"] += 1
         return frame if frame is not None else self._last_frame
 
@@ -184,45 +452,52 @@ class RemoteOverrideController:
         y1 = max(y0 + 1, min(int(y1), h))
         return x0, y0, x1, y1
 
-    def match_template_peaks(
-        self, frame, template=None, roi=None, threshold: float | None = None, max_peaks: int = 4
-    ):
-        """返回按置信度降序的 ``[(score, cx, cy), ...]``。"""
-        tpl = template if template is not None else self.template
-        if tpl is None or frame is None:
+    @staticmethod
+    def _match_entry_peaks(
+        sub: np.ndarray,
+        sub_gray: np.ndarray | None,
+        ox: int,
+        oy: int,
+        entry: dict,
+        threshold: float,
+        max_peaks: int,
+    ) -> list[tuple[float, float, float]]:
+        th, tw = entry["th"], entry["tw"]
+        if sub.shape[0] < th or sub.shape[1] < tw:
             return []
-        threshold = self.locate_conf if threshold is None else float(threshold)
-        th, tw = tpl.shape[:2]
-        if th <= 0 or tw <= 0 or frame.shape[0] < th or frame.shape[1] < tw:
-            return []
-
-        if roi is not None:
-            x0, y0, x1, y1 = self._clamp_roi(roi, frame.shape)
-            if (x1 - x0) < tw or (y1 - y0) < th:
-                return []
-            sub = frame[y0:y1, x0:x1]
-            ox, oy = x0, y0
+        tpl_m = entry["tpl_m"]
+        mask = entry["mask"]
+        if entry["use_gray"]:
+            sub_m = (
+                sub_gray
+                if sub_gray is not None
+                else (cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY) if sub.ndim == 3 else sub)
+            )
         else:
-            sub = frame
-            ox = oy = 0
+            sub_m = sub
+            if sub_m.ndim == 2 and tpl_m.ndim == 3:
+                sub_m = cv2.cvtColor(sub_m, cv2.COLOR_GRAY2BGR)
+        if sub_m.dtype != tpl_m.dtype:
+            sub_m = sub_m.astype(tpl_m.dtype)
 
-        if sub.dtype != tpl.dtype:
-            sub = sub.astype(tpl.dtype)
         try:
-            res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
+            if mask is not None:
+                res = cv2.matchTemplate(sub_m, tpl_m, cv2.TM_CCOEFF_NORMED, mask=mask)
+            else:
+                res = cv2.matchTemplate(sub_m, tpl_m, cv2.TM_CCOEFF_NORMED)
         except cv2.error:
             return []
 
+        hx, hy = entry["hx"], entry["hy"]
         peaks: list[tuple[float, float, float]] = []
-        work = res.copy()
+        work = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
         for _ in range(max(1, int(max_peaks))):
             _minv, maxv, _minl, maxl = cv2.minMaxLoc(work)
             if not np.isfinite(maxv) or maxv < threshold:
                 break
-            cx = maxl[0] + ox + tw / 2.0
-            cy = maxl[1] + oy + th / 2.0
+            cx = maxl[0] + ox + hx
+            cy = maxl[1] + oy + hy
             peaks.append((float(maxv), float(cx), float(cy)))
-            # 抑制邻域，避免同一目标被重复计数
             sx0 = max(0, maxl[0] - tw // 2)
             sy0 = max(0, maxl[1] - th // 2)
             sx1 = min(work.shape[1], maxl[0] + tw // 2 + 1)
@@ -230,9 +505,52 @@ class RemoteOverrideController:
             work[sy0:sy1, sx0:sx1] = -1.0
         return peaks
 
+    def match_template_peaks(
+        self, frame, template=None, roi=None, threshold: float | None = None, max_peaks: int = 4
+    ):
+        """返回按置信度降序的 ``[(score, cx, cy), ...]``，支持多模板与 4 通道 BGRA 掩码。"""
+        if frame is None:
+            return []
+        use_self = template is None
+        if use_self:
+            entries = self._compiled_templates
+        else:
+            raw_list = self._normalize_templates(template)
+            entries = [
+                e
+                for e in (self._compile_template(a, apply_hotspot=False) for a in raw_list)
+                if e is not None
+            ]
+        if not entries:
+            return []
+        threshold = self.locate_conf if threshold is None else float(threshold)
+
+        if roi is not None:
+            x0, y0, x1, y1 = self._clamp_roi(roi, frame.shape)
+            sub = frame[y0:y1, x0:x1]
+            ox, oy = x0, y0
+        else:
+            sub = frame
+            ox = oy = 0
+
+        need_gray = any(e["use_gray"] for e in entries)
+        sub_gray = (
+            (cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY) if sub.ndim == 3 else sub)
+            if need_gray
+            else None
+        )
+
+        best_peaks: list[tuple[float, float, float]] = []
+        best_score = -1.0
+        for entry in entries:
+            peaks = self._match_entry_peaks(sub, sub_gray, ox, oy, entry, threshold, max_peaks)
+            if peaks and peaks[0][0] > best_score:
+                best_score = peaks[0][0]
+                best_peaks = peaks
+        return best_peaks
+
     @staticmethod
     def _is_ambiguous(peaks) -> bool:
-        """次峰与首峰接近且相距够远 ⇒ 多候选，不能只信模板。"""
         if len(peaks) < 2:
             return False
         (s0, x0, y0), (s1, x1, y1) = peaks[0], peaks[1]
@@ -248,22 +566,8 @@ class RemoteOverrideController:
         expected_shift: tuple[float, float] | None = None,
         max_shift: float = 64.0,
     ) -> LocateResult:
-        """微动帧差定位：找「动了的那个小块」的质心。
-
-        这里有个必须处理的陷阱：光标从 A 移到 B 之后，帧差会出现**两团**——
-        A 处「消失了」、B 处「出现了」。取两团的总质心会落在中间（实测偏移
-        约位移的一半），所以必须二选一：
-
-        - 已知 ``hint``（微动前位置）时，用 ``hint + expected_shift`` 当先验，
-          取距离最近且不超过 ``max_shift`` 的那团；
-        - 首帧没有 ``hint`` 时，用「沿位移方向投影最大」的那团——新位置一定
-          在旧位置的位移方向上。
-
-        另外用「面积接近模板」「宽高比接近 1」排除界面动画与细长条。
-        """
-        if before is None or after is None:
-            return LocateResult(0, 0, 0.0, "none")
-        if before.shape != after.shape:
+        """微动帧差定位：找「动了的那个小块」的质心，沿位移方向取新位置。"""
+        if before is None or after is None or before.shape != after.shape:
             return LocateResult(0, 0, 0.0, "none")
 
         g0 = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY) if before.ndim == 3 else before
@@ -280,13 +584,15 @@ class RemoteOverrideController:
 
         h, w = g0.shape[:2]
         max_area = DEFAULT_MOTION_MAX_AREA_RATIO * h * w
+        if self.template is None:
+            max_area = min(max_area, DEFAULT_MOTION_NO_TPL_MAX_AREA)
         tpl_area = (
             float(self.template.shape[0] * self.template.shape[1])
             if self.template is not None
             else 0.0
         )
 
-        candidates: list[tuple[float, float, float]] = []  # (cx, cy, area)
+        candidates: list[tuple[float, float, float]] = []
         for idx in range(1, count):
             area = float(comp_stats[idx, cv2.CC_STAT_AREA])
             if area < DEFAULT_MOTION_MIN_AREA or area > max_area:
@@ -295,7 +601,9 @@ class RemoteOverrideController:
             bh = float(comp_stats[idx, cv2.CC_STAT_HEIGHT])
             if bw <= 0 or bh <= 0:
                 continue
-            if max(bw, bh) / min(bw, bh) > 4.0:  # 细长条多为界面边缘/动画扫过
+            if self.template is None and max(bw, bh) > DEFAULT_MOTION_NO_TPL_MAX_SIDE:
+                continue
+            if max(bw, bh) / min(bw, bh) > 4.0:
                 continue
             candidates.append((float(centroids[idx][0]), float(centroids[idx][1]), area))
         if not candidates:
@@ -305,7 +613,6 @@ class RemoteOverrideController:
         if hint is not None:
             sx, sy = expected_shift or (0.0, 0.0)
             ex, ey = hint[0] + sx, hint[1] + sy
-            # 取「离预期最近」的那团，而不是第一个落进范围的——旧位置也常落在范围内
             nearest = min(candidates, key=lambda c: math.hypot(c[0] - ex, c[1] - ey))
             if math.hypot(nearest[0] - ex, nearest[1] - ey) <= max_shift:
                 best = nearest
@@ -313,7 +620,6 @@ class RemoteOverrideController:
             dx, dy = float(expected_shift[0]), float(expected_shift[1])
             norm = math.hypot(dx, dy)
             if norm > 1e-6:
-                # 投影到位移方向，取最靠前的那团（= 新位置）
                 best = max(candidates, key=lambda c: (c[0] * dx + c[1] * dy) / norm)
         if best is None:
             if tpl_area > 0:
@@ -322,9 +628,7 @@ class RemoteOverrideController:
                 best = candidates[0]
 
         cx, cy, area = best
-        score = 1.0
-        if tpl_area > 0:
-            score = max(0.0, 1.0 - abs(area - tpl_area) / tpl_area)
+        score = 1.0 if tpl_area <= 0 else max(0.0, 1.0 - abs(area - tpl_area) / tpl_area)
         return LocateResult(cx, cy, float(score), "motion")
 
     def locate_cursor(
@@ -333,14 +637,13 @@ class RemoteOverrideController:
         hint: tuple[float, float] | None = None,
         allow_probe: bool = True,
     ) -> LocateResult:
-        """定位光标：先局部/全局模板匹配，失败或多候选再走微动帧差。"""
+        """定位光标：先局部/全局多模板匹配，失败或多候选再走微动帧差。"""
         frame = frame if frame is not None else self._wait_frame()
         if frame is None:
             self.stats["locate_fail"] += 1
             return LocateResult(0, 0, 0.0, "none")
 
-        peaks: list = []
-        if self.template is not None:
+        if self.templates:
             if hint is not None:
                 pad = self.roi_pad_px
                 roi = (hint[0] - pad, hint[1] - pad, hint[0] + pad, hint[1] + pad)
@@ -361,7 +664,6 @@ class RemoteOverrideController:
             self.stats["locate_fail"] += 1
             return LocateResult(0, 0, 0.0, "none")
 
-        # ---- 微动帧差兜底 ----
         before = frame
         dx, dy = self.probe_step
         try:
@@ -370,8 +672,11 @@ class RemoteOverrideController:
             self.stats["locate_fail"] += 1
             return LocateResult(0, 0, 0.0, "none")
 
+        if self.settle_delay_s > 0.0:
+            self._sleep(self.settle_delay_s)
+
         after = None
-        for _ in range(2):  # 等 1~2 帧刷新
+        for _ in range(2):
             after = self._wait_frame(timeout=max(self.frame_timeout, 0.02))
             if after is not None and after is not before:
                 break
@@ -389,14 +694,13 @@ class RemoteOverrideController:
         self.stats["locate_fail"] += 1
         return LocateResult(0, 0, 0.0, "none")
 
-    # ------------------------------------------------------------------ 移动
+    # ------------------------------------------------------------------ 同步定点移动（兼容 move_to / click_at）
     def _normal_jitter(self, err: float) -> float:
-        """法线方向的抖动幅度：中远距离最大，临近目标归零。"""
+        """法线方向的抖动幅度：中远距离最大，临近目标归零（供 move_to 兼容使用）。"""
         if self.jitter_px <= 0 or err <= self.jitter_min_dist:
             return 0.0
         span = self.jitter_full_dist - self.jitter_min_dist
         ramp = min(1.0, (err - self.jitter_min_dist) / span)
-        # 接近 settle 时再次衰减，避免在目标附近画圈
         return self.rng.gauss(0.0, self.jitter_px * ramp)
 
     def move_to(
@@ -407,7 +711,7 @@ class RemoteOverrideController:
         max_iters: int | None = None,
         start: tuple[float, float] | None = None,
     ) -> MoveStats:
-        """闭环把光标移到目标点，返回过程统计（``converged`` 表示是否收敛）。"""
+        """同步闭环把光标移到静态目标点（用于定点点击与兼容旧测试）。"""
         max_iters = self.max_iters if max_iters is None else max(1, int(max_iters))
         stats = MoveStats()
         cur = start or self.cursor
@@ -425,14 +729,10 @@ class RemoteOverrideController:
             ey = target_y - cur[1]
             err = math.hypot(ex, ey)
             stats.iters += 1
-            if err <= self.settle_px:
+            if err <= self.settle_px or err <= 1e-6:
                 stats.converged = True
-                stats.err_end = err
-                self.stats["last_err"] = err
-                return stats
-            if err <= 1e-6:
-                stats.converged = True
-                stats.err_end = 0.0
+                stats.err_end = 0.0 if err <= 1e-6 else err
+                self.stats["last_err"] = stats.err_end
                 return stats
 
             step = min(err * self.damping, self.max_step_px, err)
@@ -440,11 +740,10 @@ class RemoteOverrideController:
             off = self._normal_jitter(err)
             dx = ux * step + (-uy) * off
             dy = uy * step + (ux) * off
-            ix, iy = int(round(dx)), int(round(dy))
-            if ix == 0 and iy == 0:
-                # 亚像素误差：直接按方向补 1 px，否则永远收敛不了
-                ix = 1 if ex > 0 else (-1 if ex < 0 else 0)
-                iy = 1 if ey > 0 else (-1 if ey < 0 else 0)
+            ix, iy = self._px_to_hid_step(dx, dy, ex, ey)
+            prev_frame = self._current_frame()
+            if prev_frame is None:
+                prev_frame = self._wait_frame()
             try:
                 self.client.move_rel(ix, iy)
             except Exception:
@@ -454,22 +753,41 @@ class RemoteOverrideController:
             stats.sent.append((ix, iy))
             self.stats["moves"] += 1
 
+            if self.settle_delay_s > 0.0:
+                self._sleep(self.settle_delay_s)
+
             prev_fid = self._last_frame_id
             frame = self._wait_frame()
             if self._last_frame_id == prev_fid:
-                # 帧还没刷新就用旧图算，会重复发同一步 → 过冲，所以再等一拍
                 frame = self._wait_frame()
-            loc = self.locate_cursor(frame, hint=(cur[0] + ix, cur[1] + iy), allow_probe=False)
-            if not loc.ok:
-                # 局部跟丢：全局模板重找，再不行才用微动
-                loc = self.locate_cursor(frame, hint=None, allow_probe=False)
-            if not loc.ok:
-                loc = self.locate_cursor(frame, hint=(cur[0] + ix, cur[1] + iy), allow_probe=True)
+
+            pred_x = cur[0] + ix * self._gain_x
+            pred_y = cur[1] + iy * self._gain_y
+            if not self.templates and prev_frame is not None and frame is not None:
+                loc = self.locate_by_motion(
+                    prev_frame,
+                    frame,
+                    hint=cur,
+                    expected_shift=(ix * self._gain_x, iy * self._gain_y),
+                    max_shift=abs(ix * self._gain_x) + abs(iy * self._gain_y) + 48.0,
+                )
+                if loc.ok:
+                    self.stats["locate_ok"] += 1
+                    self.stats["locate_motion"] += 1
+                else:
+                    loc = self.locate_cursor(frame, hint=(pred_x, pred_y), allow_probe=True)
+            else:
+                loc = self.locate_cursor(frame, hint=(pred_x, pred_y), allow_probe=False)
+                if not loc.ok:
+                    loc = self.locate_cursor(frame, hint=None, allow_probe=False)
+                if not loc.ok:
+                    loc = self.locate_cursor(frame, hint=(pred_x, pred_y), allow_probe=True)
             if not loc.ok:
                 stats.locate_failures += 1
                 stats.converged = False
                 stats.err_end = err
                 return stats
+            self._update_gain(ix, iy, loc.x - cur[0], loc.y - cur[1])
             cur = (loc.x, loc.y)
             self.cursor = cur
 
@@ -482,7 +800,6 @@ class RemoteOverrideController:
 
     # ------------------------------------------------------------------ 点击
     def _click_offset(self) -> tuple[float, float]:
-        """±(3~5) px 的截断高斯偏移，保证仍在有效点击框内。"""
         limit = self.rng.uniform(3.0, max(3.0, self.click_offset_max))
         sigma = limit / 2.0
 
@@ -492,7 +809,6 @@ class RemoteOverrideController:
         return _one(), _one()
 
     def click_at(self, target_x: float, target_y: float, *, move: bool = True) -> bool:
-        """在目标点附近点击：偏移 → 到位 → down → 随机驻留 → up。"""
         ox, oy = self._click_offset()
         tx, ty = target_x + ox, target_y + oy
         if move:
@@ -519,31 +835,83 @@ class RemoteOverrideController:
         return True
 
     # ------------------------------------------------------------------ 生命周期
+    def _reset_dual_loop_state(self, init_pos: tuple[float, float] | None) -> None:
+        now = self._clock()
+        with self._lock:
+            self._est_pos = [float(init_pos[0]), float(init_pos[1])] if init_pos is not None else None
+            self._est_vel = [0.0, 0.0]
+            self._rem_cnt = [0.0, 0.0]
+            self._cum_cnt = [0, 0]
+            self._est_history.clear()
+            if self._est_pos is not None:
+                self._est_history.append((now, self._est_pos[0], self._est_pos[1], 0, 0))
+            self._gain_ref = None
+            self._in_hold = False
+            self._consec_locate_fail = 0
+            self._arc_cur = 0.0
+            self._arc_target = 0.0
+            self._arc_next_ts = now + self.rng.uniform(0.35, 0.65)
+            self._drift_cur = [0.0, 0.0]
+            self._drift_target = [0.0, 0.0]
+            self._drift_next_ts = now + self.rng.uniform(0.8, 1.6)
+            self._pulse_cur = 1.0
+            self._pulse_target = 1.0
+            self._pulse_next_ts = now + self.rng.uniform(0.32, 0.72)
+            self._vel_ref_dir = (0.0, 0.0)
+            self._reversal_until = 0.0
+            self._reversal_cooldown_until = 0.0
+            self._high_conf_anchor = None
+            self._target_bounds = None
+            self._last_obs_ts = now if init_pos is not None else None
+            self._last_move_ts = None
+
     def start(self, game_type: str | None = None, phase: str | None = None) -> bool:
-        """进入接管：发 start，定位首帧光标，启动跟随线程。"""
+        """进入接管：发 start，定位首帧光标，启动双环（100 Hz 运动 + 视觉闭环）线程。"""
         self.client.start(game_type=game_type, phase=phase)
         loc = self.locate_cursor()
-        self.cursor = (loc.x, loc.y) if loc.ok else None
+        init_pos = (loc.x, loc.y) if loc.ok else None
+        self.cursor = init_pos
+        self._reset_dual_loop_state(init_pos)
         with self._lock:
             self._active = True
             self._stop.clear()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
-                    target=self._worker, daemon=True, name="RemoteOverride"
+                    target=self._motion_worker, daemon=True, name="RemoteMotion100Hz"
                 )
                 self._thread.start()
+            if self._vision_thread is None or not self._vision_thread.is_alive():
+                self._vision_thread = threading.Thread(
+                    target=self._vision_worker, daemon=True, name="RemoteVisionLoop"
+                )
+                self._vision_thread.start()
         return loc.ok
 
+    def pause_tracking(self) -> None:
+        """暂停鼠标跟随输出（清空目标并归零速度），但保持接管通道与心跳不断开（用于测谎结束关弹窗）。"""
+        with self._lock:
+            self._target = None
+            self._smooth_target = None
+            self._target_vel = (0.0, 0.0)
+            self._est_vel = [0.0, 0.0]
+            self._rem_cnt = [0.0, 0.0]
+            self._want_click = False
+            self._in_hold = False
+
     def end(self, reason: str | None = None) -> None:
-        """结束接管：停跟随线程并归还控制权。幂等。"""
+        """结束接管：停双环线程并归还控制权。幂等。"""
         with self._lock:
             self._active = False
             self._stop.set()
             self._wake.set()
-            thread = self._thread
+            m_thread = self._thread
+            v_thread = self._vision_thread
             self._thread = None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
+            self._vision_thread = None
+        cur_th = threading.current_thread()
+        for th in (m_thread, v_thread):
+            if th is not None and th.is_alive() and th is not cur_th:
+                th.join(timeout=1.0)
         try:
             self.client.end(reason=reason)
         except Exception:
@@ -554,49 +922,536 @@ class RemoteOverrideController:
         with self._lock:
             return self._active
 
-    # ------------------------------------------------------------------ 跟随线程
-    def submit_target(self, x: float, y: float, *, click: bool = False) -> None:
-        """提交最新目标（非阻塞）。工作线程总是处理「最新」目标，不排队。"""
+    # ------------------------------------------------------------------ 目标提交（α-β 滤波 + 低置信保护 + 石盘围栏）
+    def submit_target(
+        self,
+        x: float,
+        y: float,
+        *,
+        click: bool = False,
+        confidence: float = 1.0,
+        bounds: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        """提交最新目标（非阻塞）。用 α-β 滤波消除检测抖动，并防低置信飘框与越出石盘框。
+
+        bounds: 可选石盘 ROI `(x, y, w, h)`，目标与预测点均严格钳制在其内缩安全区内。
+        """
+        nx, ny = float(x), float(y)
+        conf = float(confidence)
+        now = self._clock()
         with self._lock:
-            self._target = (float(x), float(y))
+            if bounds is not None and len(bounds) == 4:
+                bx, by, bw, bh = [float(v) for v in bounds]
+                if bw > 40.0 and bh > 40.0:
+                    pad = 14.0
+                    self._target_bounds = (bx + pad, by + pad, bx + bw - pad, by + bh - pad)
+            if self._target_bounds is not None:
+                x0, y0, x1, y1 = self._target_bounds
+                nx = max(x0, min(x1, nx))
+                ny = max(y0, min(y1, ny))
+
+            # 低置信度飘框保护：conf < 0.42（COAST/弱检）偏离高置信锚点 >38px 时阻尼回拉，防被假框拽出图形
+            low_conf = conf < 0.42
+            if not low_conf:
+                self._high_conf_anchor = (nx, ny)
+            elif self._high_conf_anchor is not None:
+                ax, ay = self._high_conf_anchor
+                dev = math.hypot(nx - ax, ny - ay)
+                if dev > 38.0:
+                    blend = 0.30
+                    nx = ax + (nx - ax) * blend
+                    ny = ay + (ny - ay) * blend
+
+            if self._smooth_target is None or (now - self._target_ts) > 0.35:
+                self._smooth_target = (nx, ny)
+                self._target_vel = (0.0, 0.0)
+            else:
+                dt = max(0.005, min(0.25, now - self._target_ts))
+                sx, sy = self._smooth_target
+                vx, vy = self._target_vel
+                # 预测当前平滑目标
+                px = sx + vx * dt
+                py = sy + vy * dt
+                rx = nx - px
+                ry = ny - py
+                rmag = math.hypot(rx, ry)
+                if rmag > 120.0:
+                    # 目标大跳（重锁/切目标）：直接重置
+                    self._smooth_target = (nx, ny)
+                    self._target_vel = (0.0, 0.0)
+                elif rmag >= 1.2 or math.hypot(vx, vy) > 25.0:
+                    tau = self.target_smooth_s
+                    alpha = 1.0 if tau <= 1e-4 else (1.0 - math.exp(-dt / tau))
+                    alpha = max(0.22, min(1.0, alpha))
+                    if low_conf:
+                        alpha *= 0.55
+                    beta = (alpha * alpha) / max(0.2, 2.0 - alpha)
+                    new_sx = px + alpha * rx
+                    new_sy = py + alpha * ry
+                    new_vx = vx + (beta / dt) * rx
+                    new_vy = vy + (beta / dt) * ry
+                    if low_conf:
+                        new_vx *= 0.65
+                        new_vy *= 0.65
+                    spd = math.hypot(new_vx, new_vy)
+                    if spd > DEFAULT_MAX_TARGET_SPEED_PX_S:
+                        sc = DEFAULT_MAX_TARGET_SPEED_PX_S / spd
+                        new_vx *= sc
+                        new_vy *= sc
+                    self._smooth_target = (new_sx, new_sy)
+                    self._target_vel = (new_vx, new_vy)
+                else:
+                    # 目标静止小噪声：速度平滑归零
+                    decay = math.exp(-dt / 0.05)
+                    self._target_vel = (vx * decay, vy * decay)
+
+            self._target = (nx, ny)
+            self._target_ts = now
             self._target_seq += 1
             if click:
                 self._want_click = True
                 self._clicked_seq = -1
         self._wake.set()
 
-    def _worker(self) -> None:
-        while not self._stop.is_set():
-            if not self._wake.wait(0.05):
-                continue
-            self._wake.clear()
+    # ------------------------------------------------------------------ Smith 预估器历史插值
+    def _lookup_delayed_est_locked(self, target_t: float) -> tuple[float, float, float, float] | None:
+        """从历史缓冲线性插值出 `target_t`（即 t_obs - hardware_latency_s）时刻的预测位置与累计计数。"""
+        hist = self._est_history
+        if not hist:
+            return None
+        if target_t <= hist[0][0]:
+            _, ex, ey, cx, cy = hist[0]
+            return ex, ey, float(cx), float(cy)
+        if target_t >= hist[-1][0]:
+            _, ex, ey, cx, cy = hist[-1]
+            return ex, ey, float(cx), float(cy)
+        # 从尾向前扫（大多数查询在近 100ms 内，只需 5~10 步）
+        for i in range(len(hist) - 1, 0, -1):
+            t1, x1, y1, c1x, c1y = hist[i]
+            t0, x0, y0, c0x, c0y = hist[i - 1]
+            if t0 <= target_t <= t1:
+                span = max(1e-6, t1 - t0)
+                u = (target_t - t0) / span
+                return (
+                    x0 + u * (x1 - x0),
+                    y0 + u * (y1 - y0),
+                    c0x + u * (c1x - c0x),
+                    c0y + u * (c1y - c0y),
+                )
+        _, ex, ey, cx, cy = hist[-1]
+        return ex, ey, float(cx), float(cy)
+
+    def _home_cursor_to_center(self) -> None:
+        """光标在游戏窗口外不可见时，先贴左上角 (0,0) 再用中等步长拉入屏幕中心区。"""
+        with self._lock:
+            self._homing_in_progress = True
+        try:
+            for _ in range(10):
+                if self._stop.is_set():
+                    return
+                self.client.move_rel(-100, -100)
+                if self.hardware_latency_s > 0.0:
+                    self._sleep(0.008)
+            for _ in range(10):
+                if self._stop.is_set():
+                    return
+                self.client.move_rel(30, 24)
+                if self.hardware_latency_s > 0.0:
+                    self._sleep(0.012)
+            self.stats["moves"] += 20
+            if self.hardware_latency_s > 0.0:
+                self._sleep(max(self.hardware_latency_s, 0.08))
+        except Exception:
+            pass
+        finally:
             with self._lock:
-                if not self._active:
-                    continue
-                target = self._target
-                seq = self._target_seq
-                want_click = self._want_click
-                clicked = self._clicked_seq
-            if target is None:
+                self._homing_in_progress = False
+
+    # ------------------------------------------------------------------ 外环：异步视觉闭环 + Smith 预估器
+    def _vision_step(self) -> None:
+        with self._lock:
+            if not self._active or self._homing_in_progress:
+                return
+            est_now = tuple(self._est_pos) if self._est_pos is not None else self.cursor
+
+        prev_fid = self._last_frame_id
+        frame = self._wait_frame(timeout=max(0.02, self.frame_timeout))
+        if frame is None or (self._last_frame_id == prev_fid and prev_fid >= 0):
+            return
+        t_obs = self._clock()
+        fh, fw = frame.shape[:2]
+
+        # 用延迟补偿后的位置作为 ROI 搜索提示，精准框住当前真实画面中的光标
+        with self._lock:
+            delayed = self._lookup_delayed_est_locked(t_obs - self.hardware_latency_s)
+            if delayed is not None:
+                hint = (
+                    max(0.0, min(fw - 1.0, delayed[0])),
+                    max(0.0, min(fh - 1.0, delayed[1])),
+                )
+            elif est_now is not None:
+                hint = (
+                    max(0.0, min(fw - 1.0, est_now[0])),
+                    max(0.0, min(fh - 1.0, est_now[1])),
+                )
+            else:
+                hint = None
+
+        if self.templates:
+            loc = self.locate_cursor(frame, hint=hint, allow_probe=False)
+            if not loc.ok and hint is not None:
+                loc = self.locate_cursor(frame, hint=None, allow_probe=False)
+        else:
+            loc = self.locate_cursor(frame, hint=hint, allow_probe=True)
+
+        if not loc.ok:
+            self._consec_locate_fail += 1
+            if self.templates and self._consec_locate_fail >= 3:
+                now_h = self._clock()
+                if (now_h - self._last_home_ts) >= 2.0:
+                    self._last_home_ts = now_h
+                    self._home_cursor_to_center()
+            return
+
+        self._consec_locate_fail = 0
+        obs_x, obs_y = float(loc.x), float(loc.y)
+        self.cursor = (obs_x, obs_y)
+
+        with self._lock:
+            self._last_obs_ts = t_obs
+            if self._est_pos is None:
+                self._est_pos = [obs_x, obs_y]
+                self._est_history.append((t_obs, obs_x, obs_y, self._cum_cnt[0], self._cum_cnt[1]))
+                self._gain_ref = (t_obs, obs_x, obs_y, float(self._cum_cnt[0]), float(self._cum_cnt[1]))
+                return
+
+            delayed = self._lookup_delayed_est_locked(t_obs - self.hardware_latency_s)
+            if delayed is None:
+                return
+            est_dx, est_dy, del_cx, del_cy = delayed
+            drift_x = obs_x - est_dx
+            drift_y = obs_y - est_dy
+            drift_mag = math.hypot(drift_x, drift_y)
+            self.stats["last_drift_px"] = round(drift_mag, 2)
+
+            # Smith 预估融合：温和修正虚拟光标漂移，大偏差时快速拉回
+            if drift_mag > 120.0:
+                gain_c = 0.75
+                cx_corr, cy_corr = drift_x * gain_c, drift_y * gain_c
+                self._est_vel[0] *= 0.4
+                self._est_vel[1] *= 0.4
+            else:
+                cx_corr = max(-30.0, min(30.0, drift_x * self.drift_corr_gain))
+                cy_corr = max(-30.0, min(30.0, drift_y * self.drift_corr_gain))
+
+            self._est_pos[0] = max(0.0, min(fw - 1.0, self._est_pos[0] + cx_corr))
+            self._est_pos[1] = max(0.0, min(fh - 1.0, self._est_pos[1] + cy_corr))
+
+            # 同步平移历史轨迹基准，避免同一漂移在下一视觉帧被重复纠偏造成振荡！
+            if len(self._est_history) > 0:
+                shifted = deque(
+                    ((ht, hx + cx_corr, hy + cy_corr, hcx, hcy) for (ht, hx, hy, hcx, hcy) in self._est_history),
+                    maxlen=self._est_history.maxlen,
+                )
+                self._est_history = shifted
+
+            # 窗口化线性增益自适应（避开窗口边沿，增大干净步长门槛与阻尼防止增益乱飘引发过冲）
+            margin = 28.0
+            in_bounds = (margin <= obs_x <= fw - margin) and (margin <= obs_y <= fh - margin)
+            if self.adaptive_gain and in_bounds:
+                if self._gain_ref is None:
+                    self._gain_ref = (t_obs, obs_x, obs_y, del_cx, del_cy)
+                else:
+                    rt, rx, ry, rcx, rcy = self._gain_ref
+                    dt_g = t_obs - rt
+                    dcx = del_cx - rcx
+                    dcy = del_cy - rcy
+                    dox = obs_x - rx
+                    doy = obs_y - ry
+                    if dt_g >= 0.16 and (abs(dcx) >= 24.0 or abs(dcy) >= 24.0):
+                        ema = 0.12
+                        if abs(dcx) >= 24.0 and dox * dcx > 0.0:
+                            gx = dox / dcx
+                            if 0.75 <= gx <= DEFAULT_GAIN_MAX:
+                                self._gain_x = (1.0 - ema) * self._gain_x + ema * gx
+                                self.stats["gain_x"] = round(self._gain_x, 3)
+                        if abs(dcy) >= 24.0 and doy * dcy > 0.0:
+                            gy = doy / dcy
+                            if 0.75 <= gy <= DEFAULT_GAIN_MAX:
+                                self._gain_y = (1.0 - ema) * self._gain_y + ema * gy
+                                self.stats["gain_y"] = round(self._gain_y, 3)
+                        self._gain_ref = (t_obs, obs_x, obs_y, del_cx, del_cy)
+                    elif dt_g > 0.85:
+                        self._gain_ref = (t_obs, obs_x, obs_y, del_cx, del_cy)
+
+    def _vision_worker(self) -> None:
+        while not self._stop.is_set():
+            t0 = self._clock()
+            with self._lock:
+                active = self._active and self._target is not None
+            if not active:
+                self._wake.wait(0.05)
                 continue
-            stats = self.move_to(target[0], target[1])
-            self._last_move = stats
-            if stats.converged and want_click and clicked != seq:
-                if self.click_at(target[0], target[1], move=False):
+            self._vision_step()
+            spent = self._clock() - t0
+            rem = self.vision_period_s - spent
+            if rem > 0.002 and not self._stop.is_set():
+                self._stop.wait(rem)
+
+    # ------------------------------------------------------------------ 内环：100 Hz 连续微步平滑轨迹
+    def _motion_step(self, dt: float) -> None:
+        now = self._clock()
+        with self._lock:
+            if not self._active or self._target is None or self._est_pos is None or self._homing_in_progress:
+                return
+            tx, ty = self._smooth_target if self._smooth_target is not None else self._target
+            raw_tx, raw_ty = self._target
+            vx_t, vy_t = self._target_vel
+            tts = self._target_ts
+            seq = self._target_seq
+            want_click = self._want_click
+            clicked = self._clicked_seq
+            ex0, ey0 = self._est_pos[0], self._est_pos[1]
+            evx, evy = self._est_vel[0], self._est_vel[1]
+            gx, gy = self._gain_x, self._gain_y
+            fw, fh = self._frame_size
+            t_bounds = self._target_bounds
+
+        # 1) 目标前馈（停更 >0.12s 时平滑衰减，不盲冲）
+        age = max(0.0, now - tts)
+        vel_decay = 1.0 if age <= 0.10 else math.exp(-(age - 0.10) / 0.05)
+        svx = vx_t * vel_decay
+        svy = vy_t * vel_decay
+        t_spd = math.hypot(svx, svy)
+
+        # 1.5) 真人连续跟靶生理调制（带 0.85s 冷却的折返滞后 + 轻度内圈漫游 + 呼吸增益）
+        in_reversal = False
+        pulse_mult = 1.0
+        drift_ox = 0.0
+        drift_oy = 0.0
+        if self.human_pursuit_enabled:
+            # A) 急转/折返生理反应延迟：带 0.85s 冷却，彻底杜绝连环锁死导致甩出图形/画圈
+            if self.human_reversal_lag_s > 0.0 and t_spd > 55.0:
+                ux_t, uy_t = svx / t_spd, svy / t_spd
+                rx_dir, ry_dir = self._vel_ref_dir
+                r_mag = math.hypot(rx_dir, ry_dir)
+                if r_mag > 0.35:
+                    cos_turn = (ux_t * rx_dir + uy_t * ry_dir) / r_mag
+                    if cos_turn < 0.45 and now >= self._reversal_until and now >= self._reversal_cooldown_until:
+                        jitter_lag = self.human_reversal_lag_s * self.rng.uniform(0.75, 1.25)
+                        self._reversal_until = now + jitter_lag
+                        self._reversal_cooldown_until = self._reversal_until + 0.85
+                dir_a = 1.0 - math.exp(-dt / 0.11)
+                nx_d = rx_dir + dir_a * (ux_t - rx_dir)
+                ny_d = ry_dir + dir_a * (uy_t - ry_dir)
+                n_m = math.hypot(nx_d, ny_d)
+                if n_m > 1e-4:
+                    self._vel_ref_dir = (nx_d / n_m, ny_d / n_m)
+                else:
+                    self._vel_ref_dir = (ux_t, uy_t)
+            elif t_spd <= 20.0:
+                decay_d = math.exp(-dt / 0.25)
+                self._vel_ref_dir = (self._vel_ref_dir[0] * decay_d, self._vel_ref_dir[1] * decay_d)
+            in_reversal = now < self._reversal_until
+
+            # B) 内圈极轻低频漫游（半径 5px，周期 1.4~2.8s，不引发绕圈）
+            if self.human_aim_drift_px > 0.0:
+                if now >= self._drift_next_ts:
+                    ang = self.rng.uniform(0.0, math.tau)
+                    rad = self.rng.uniform(0.25, 1.0) * self.human_aim_drift_px
+                    self._drift_target = [math.cos(ang) * rad, math.sin(ang) * rad]
+                    self._drift_next_ts = now + self.rng.uniform(1.4, 2.8)
+                da = 1.0 - math.exp(-dt / 1.1)
+                self._drift_cur[0] += da * (self._drift_target[0] - self._drift_cur[0])
+                self._drift_cur[1] += da * (self._drift_target[1] - self._drift_cur[1])
+                drift_ox, drift_oy = self._drift_cur[0], self._drift_cur[1]
+
+            # C) 子运动节律呼吸增益（0.86~1.12 柔和起伏，不削弱稳态锁定）
+            if now >= self._pulse_next_ts:
+                self._pulse_target = self.rng.uniform(0.86, 1.12)
+                self._pulse_next_ts = now + self.rng.uniform(0.32, 0.72)
+            pa = 1.0 - math.exp(-dt / 0.14)
+            self._pulse_cur += pa * (self._pulse_target - self._pulse_cur)
+            pulse_mult = self._pulse_cur
+
+        lead_scale = 0.25 if in_reversal else 1.0
+        lead_s = (min(0.025, age) + self.feedforward_lead_s) * lead_scale
+        lead_dx = svx * lead_s
+        lead_dy = svy * lead_s
+        lead_mag = math.hypot(lead_dx, lead_dy)
+        if lead_mag > DEFAULT_FEEDFORWARD_MAX_PX:
+            sc = DEFAULT_FEEDFORWARD_MAX_PX / lead_mag
+            lead_dx *= sc
+            lead_dy *= sc
+        raw_aim_x = max(8.0, min(fw - 8.0, tx + lead_dx))
+        raw_aim_y = max(8.0, min(fh - 8.0, ty + lead_dy))
+        if t_bounds is not None:
+            raw_aim_x = max(t_bounds[0], min(t_bounds[2], raw_aim_x))
+            raw_aim_y = max(t_bounds[1], min(t_bounds[3], raw_aim_y))
+
+        # 真实距离先按无漫游中心计算；偏远(>32px)时自动衰减漫游
+        core_dist = math.hypot(raw_aim_x - ex0, raw_aim_y - ey0)
+        if drift_ox != 0.0 or drift_oy != 0.0:
+            drift_att = max(0.0, min(1.0, (34.0 - core_dist) / 18.0))
+            aim_x = max(8.0, min(fw - 8.0, raw_aim_x + drift_ox * drift_att))
+            aim_y = max(8.0, min(fh - 8.0, raw_aim_y + drift_oy * drift_att))
+            if t_bounds is not None:
+                aim_x = max(t_bounds[0], min(t_bounds[2], aim_x))
+                aim_y = max(t_bounds[1], min(t_bounds[3], aim_y))
+        else:
+            aim_x, aim_y = raw_aim_x, raw_aim_y
+
+        # 2) 低频同侧拟人弧度：仅在 dist > 55px 远距大飞时生效，图形内部绝不加垂直切向力（彻底根治画圈！）
+        err_x = aim_x - ex0
+        err_y = aim_y - ey0
+        dist = math.hypot(err_x, err_y)
+        self.stats["last_err"] = round(core_dist, 2)
+
+        if self.arc_max_ratio > 0.0:
+            if now >= self._arc_next_ts:
+                sign = 1.0 if self.rng.random() < 0.5 else -1.0
+                self._arc_target = sign * self.rng.uniform(0.35, 1.0) * self.arc_max_ratio
+                self._arc_next_ts = now + self.rng.uniform(0.45, 0.70)
+            arc_alpha = 1.0 - math.exp(-dt / 0.18)
+            self._arc_cur += arc_alpha * (self._arc_target - self._arc_cur)
+            if dist > 55.0:
+                ramp = min(1.0, (dist - 55.0) / 100.0)
+                ux, uy = err_x / dist, err_y / dist
+                arc_off = self._arc_cur * min(dist, 180.0) * ramp
+                err_x += (-uy) * arc_off
+                err_y += ux * arc_off
+
+        # 3) 滞回伴行带（HOLD）：进圈保持 0.72*kp 阻尼，稳跟不松垮
+        if self._in_hold:
+            if core_dist >= self.hold_exit_px:
+                self._in_hold = False
+        else:
+            if core_dist <= self.hold_enter_px:
+                self._in_hold = True
+
+        if core_dist <= self.settle_px and t_spd < 18.0:
+            with self._lock:
+                self._est_vel[0] *= math.exp(-dt / 0.020)
+                self._est_vel[1] *= math.exp(-dt / 0.020)
+                self._est_history.append((now, self._est_pos[0], self._est_pos[1], self._cum_cnt[0], self._cum_cnt[1]))
+            if want_click and clicked != seq:
+                if self.click_at(raw_tx, raw_ty, move=False):
                     with self._lock:
                         self._clicked_seq = seq
                         self._want_click = False
+            return
+
+        # 4) 过阻尼直驱速度律：速度前馈权重 0.60（目标刹停/转弯时零惯性甩过头画圈），大误差全增益快拉回
+        eff_pulse = pulse_mult if core_dist < 26.0 else 1.0
+        kp_eff = (self.kp * 0.72 if self._in_hold else self.kp) * eff_pulse
+        ff_vel_gain = 0.60
+        if in_reversal and core_dist < 26.0:
+            kp_eff *= 0.78
+            ff_vel_gain = 0.45
+        v_des_x = svx * ff_vel_gain + kp_eff * err_x
+        v_des_y = svy * ff_vel_gain + kp_eff * err_y
+        v_mag = math.hypot(v_des_x, v_des_y)
+        if v_mag > self.max_speed_px_s:
+            sc = self.max_speed_px_s / v_mag
+            v_des_x *= sc
+            v_des_y *= sc
+
+        # 4) 物理手腕惯性平滑（一阶速度滤波，彻底消除 10ms 级急折抖动）
+        slew = 1.0 - math.exp(-dt / self.vel_tau_s)
+        nvx = evx + slew * (v_des_x - evx)
+        nvy = evy + slew * (v_des_y - evy)
+
+        # 5) 换算为小步长线性 HID 计数 + 小数余量累积（锁死在线性小步区）
+        dx_px = nvx * dt
+        dy_px = nvy * dt
+        with self._lock:
+            fx = dx_px / gx + self._rem_cnt[0]
+            fy = dy_px / gy + self._rem_cnt[1]
+            cap = self.max_micro_step_cnt
+            ix = max(-cap, min(cap, int(round(fx))))
+            iy = max(-cap, min(cap, int(round(fy))))
+            self._rem_cnt[0] = max(-1.0, min(1.0, fx - ix))
+            self._rem_cnt[1] = max(-1.0, min(1.0, fy - iy))
+            self._est_vel[0] = nvx
+            self._est_vel[1] = nvy
+
+        if ix != 0 or iy != 0:
+            try:
+                self.client.move_rel(ix, iy)
+            except Exception:
+                return
+            with self._lock:
+                self._last_move_ts = now
+                self._est_pos[0] = max(0.0, min(fw - 1.0, self._est_pos[0] + ix * gx))
+                self._est_pos[1] = max(0.0, min(fh - 1.0, self._est_pos[1] + iy * gy))
+                self._cum_cnt[0] += ix
+                self._cum_cnt[1] += iy
+                self._est_history.append((now, self._est_pos[0], self._est_pos[1], self._cum_cnt[0], self._cum_cnt[1]))
+            self.stats["moves"] += 1
+        else:
+            with self._lock:
+                self._est_history.append((now, self._est_pos[0], self._est_pos[1], self._cum_cnt[0], self._cum_cnt[1]))
+
+    def _next_step_period(self, base_period: float) -> float:
+        """发包周期微抖动（打散固定 100 Hz 等间隔机器节律，同时均值严格保持 base_period）。"""
+        if not self.human_pursuit_enabled or self.human_cadence_jitter <= 0.0:
+            return base_period
+        j = self.human_cadence_jitter
+        delta = max(-j, min(j, self.rng.gauss(0.0, j * 0.55)))
+        return max(0.004, base_period * (1.0 + delta))
+
+    def _motion_worker(self) -> None:
+        period = 1.0 / self.output_hz
+        hi_res = _winmm_begin_period(1) if period < 0.015 else False
+        try:
+            last_t = self._clock()
+            next_deadline = last_t + self._next_step_period(period)
+            while not self._stop.is_set():
+                with self._lock:
+                    active = self._active and self._target is not None
+                if not active:
+                    self._wake.wait(0.04)
+                    self._wake.clear()
+                    last_t = self._clock()
+                    next_deadline = last_t + self._next_step_period(period)
+                    continue
+                now = self._clock()
+                dt = max(0.002, min(0.04, now - last_t))
+                last_t = now
+                self._motion_step(dt)
+                next_deadline += self._next_step_period(period)
+                sleep_s = next_deadline - self._clock()
+                if sleep_s > 0.001:
+                    self._stop.wait(sleep_s)
+                else:
+                    next_deadline = self._clock()
+        finally:
+            if hi_res:
+                _winmm_end_period(1)
 
     def status(self) -> dict:
+        now = self._clock()
         with self._lock:
+            obs_age_ms = round((now - self._last_obs_ts) * 1000.0, 1) if self._last_obs_ts is not None else None
+            move_age_ms = round((now - self._last_move_ts) * 1000.0, 1) if self._last_move_ts is not None else None
             return {
                 "active": self._active,
                 "cursor": self.cursor,
+                "est_cursor": tuple(round(v, 1) for v in self._est_pos) if self._est_pos is not None else None,
                 "target": self._target,
-                "template": self.template is not None,
+                "obs_age_ms": obs_age_ms,
+                "last_move_age_ms": move_age_ms,
+                "template": bool(self.templates),
+                "templates_count": len(self.templates),
                 "damping": self.damping,
                 "max_step_px": self.max_step_px,
                 "settle_px": self.settle_px,
+                "hardware_latency_ms": round(self.hardware_latency_s * 1000.0, 1),
+                "in_hold": self._in_hold,
+                "human_pursuit_enabled": self.human_pursuit_enabled,
+                "aim_drift_px": round(math.hypot(self._drift_cur[0], self._drift_cur[1]), 1),
+                "in_reversal_lag": now < self._reversal_until,
+                "pulse_gain": round(self._pulse_cur, 3),
                 **self.stats,
             }
 

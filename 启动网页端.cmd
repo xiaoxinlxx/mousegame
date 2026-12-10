@@ -2,7 +2,11 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-set "MINIGAME_TRACKER=yolo-identity-v2-cpu3"
+set "MINIGAME_TRACKER=temporal-yolo11n"
+if exist "%~dp0models\lie_yolo11n_temporal.pt" (
+    set "LIE_YOLO_WEIGHTS=models\lie_yolo11n_temporal.pt"
+    set "LIE_YOLO_IMGSZ=640"
+)
 set "PORT=8088"
 set "URL=http://127.0.0.1:8088"
 rem 识别提速排查：打开后每帧把 guard/pre/yolo/reg/assoc 耗时写进会话日志（stage_ms）

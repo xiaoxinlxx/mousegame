@@ -2287,3 +2287,115 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
 **重启后的实测**：`remote.enabled=true`（用户此前勾过），服务如实报
 「共享内存 LocalKVM_Frame_v1 打不开，双机模式无画面来源」，`capture_mode` 为 `IDLE` ——
 不再偷偷抓本地窗口，符合预期。
+
+
+---
+
+## D-056：引入「背景相位对齐 3 通道时序灰度图 + 单类 YOLO11n」路线（opt-in，零破坏兼容）
+- 日期：2026-12-10
+- 状态：生效（离线实测已达标，默认主力仍保留 `lie_yolo11s.pt` 待实机验收后决定是否切换）
+- 决定：
+  1. 新增 `tracker/temporal_assembler.py`：按真实时间戳（`t-100ms`, `t-50ms`, `t`）复用亚像素 FFT `PhaseRegistration` 对齐历史两帧背景，生成 3 通道时序灰度图 `[aligned_100ms, aligned_50ms, current_gray]`，并对绿色准心做局域 `TELEA` 修补与三通道中性灰化，同时提供去拖尾三帧交集残差 `min(|I(t)-I_50|, |I(t)-I_100|)`。
+  2. 新增 `tracker/temporal_yolo_tracker.py`（`TemporalYoloTracker`）：倒计时静止期沿用白色实体质心锁定，运动期直接将 3 通道时序图喂给单类 `YOLO11n`（`imgsz=640`, 仅 1 类 `target`）并接入 `MotionDecoder`；网页选模型或 `MINIGAME_TRACKER=temporal-yolo11n` 自动启用。
+  3. 训练必须关闭 `hsv_h=0.0, hsv_s=0.0`（防止色相旋转破坏时间方向因果编码）并叠加随机假准星反捷径增强 + 纯灰静态负样本。
+- 原因：
+  - 现役单帧 `lie_yolo11s.pt` 无法在检测层区分真假图形（尤其是真假外观 100% 相同的版本），必须检出全部 ~15 个候选再靠下游 `DecoyConstellation` + 36 维 MLP 判别，导致重叠区合框/框喘息抖动（2.4~4.1 px）与 ~26 ms 推理延迟。
+  - 背景对齐后的 3 通道时序图使静态诱饵自然退化为纯灰、独立移动真目标产生强 RGB 色散，让 2.60M 参数的 `YOLO11n` 在检测层直接切出真目标。
+- 影响：
+  - 产出本地模型 `models/lie_yolo11n_temporal.pt`（5.49 MB，不入 git 仓），独立视频验证集 `mAP50=0.994 / mAP50-95=0.816`；
+  - 3 段未见实测视频中整帧耗时由 `25.5~27.5 ms` 降至 `13.2~15.8 ms`（**63~76 FPS**），抖动下降 **35%~58%**，无准心 `cycle_00065.avi` 的 TRACK 占比由 `56.9%` 升至 `97.8%`；
+  - `lie_yolo11s.pt`、`identity_motion_v1.json` 与 `YoloMotionTracker` 保持 100% 不变，随时可无损切换对比。
+
+### D-056 续（v2 全量数据扩容与 6 视频盲测，2026-12-10）
+- 核查 `分类/photo1`（352 局 `750×500` BMP）：全部为 `1.7~1.8 FPS`（`8ms` / `600ms` 交替采样），不适合直接切 50/100ms 真实序列，但全程无准心且覆盖全石盘图形；遂用于产出 **300 张零准心静态石盘硬负样本** + **300 张同材质浮雕独立运动合成硬正样本**（含 20% 边缘截断）。
+- 增量合并 `分类/实际视频` `#30~#64` 共 35 段新真实视频（60/30/20/15 FPS 步长）后，训练集达 **3,158 张**、验证集 **777 张**（严格保留 `#65~#74` 共 10 段视频 + `cycle_00065.avi` 盲测）。
+- v2（40 轮 + `cos_lr=True`）独立验证集 `mAP50-95` 由 `0.816 → 0.852`（`+3.6%`，P `99.0%` / R `99.2%` / mAP50 `0.994`）；6 段盲测视频均值抖动由现役 `3.43 px` / v1 `1.70 px` 降至 **`1.48 px`**，难点视频 `2026.11.22 - 21.52` 跟踪率 `82.0% → 95.6%`、无准心 `cycle_00065.avi` 跟踪率 `56.9% → 98.3%`。旧 v1 保留为 `models/lie_yolo11n_temporal_v1.pt` 供对照。
+
+
+---
+
+## D-057：双机远程控鼠重构为「100 Hz 连续微步 + 80 ms Smith 预估器」双环架构并重置参数
+- 日期：2026-12-10
+- 状态：生效（游戏机硬件闭环实测达标）
+- 决定：
+  1. `tools/remote_override.py` 改为双环解耦：内环 `RemoteMotion100Hz` 以 100 Hz 输出 `1~10 count` 连续微步（含 `vel_tau_s=0.032` 惯性滤波、小数余量累积、`0.45~0.70s` 慢变浅弧、`10/18px` 滞回伴行带与 α-β 目标滤波）；外环 `RemoteVisionLoop` 以 ~20 Hz 运行多模板定位并用 **80 ms Smith 预估器** 对齐历史预测做无过冲漂移融合与窗口化增益更新。
+  2. 新建 `assets/cursors/` 同时放置 `maple_cursor.png`（28×21，自动指尖 `(3,3)`）与 `Mobile_cursor_17.png`（38×38，自动中心 `(19,19)`），修复原对对称准心误套 `(3,3)` 偏移 16 px 的缺陷。
+  3. 重置 `web_settings.json` / `input_controller.py` / `web_gui_server.py` 全部双机参数（`output_hz=100, hardware_latency_s=0.080, kp=9.0, vel_tau_s=0.032, lead=0.050, max_micro_step_cnt=10, drift_corr_gain=0.45, arc_max_ratio=0.045, initial_gain=1.0`），并在 `启动网页端.cmd` 默认启用 `models/lie_yolo11n_temporal.pt`（`imgsz=640`）。
+- 原因：
+  - `11:02` 实机日志证实 `temporal v2` 已把识别拉到 `35 FPS` 且目标抖动仅 `2.74 px`，指针晃动源于旧控制器的 `16.5 Hz` 大步跳-停脉冲、45ms<80ms RTT 延迟过冲、逐拍白噪声左右抖动与 EPP 大步非线性暴冲。
+- 实机验证（游戏机 `COM3` + UVC 60fps，`175~225 px/s` + `2.2px` 噪声 @ 35 Hz）：
+  - `E2E err`: `mean=16.8 px / p50=17.1 px / p90=22.5 px / max=27.0 px`（**`≤30px: 100%`**）；
+  - 流畅度：`98.5 Hz` 连续输出、`cnt_p50=2.0 / max=4`、反转率 **`0.5%`**、Smith 漂移 `p50=1.5 px`、线性增益 `(1.029, 1.000)`、模板命中 `95/95`；
+  - 单元测试 `96/96 OK`。
+
+
+---
+
+## D-058：背景相位配准提速（修复 384×256 零缓存退化）+ 起跑防瞬跳 + 双机光标日志回写 + 6 份真人轨迹标定拟人双环
+- 日期：2026-12-10
+- 状态：生效（离线全链路基准 + 80ms 折返仿真 + 98/98 单测通过；实机手感待重启网页端复核）
+- 决定：
+  1. **修复 `PhaseRegistration` 零缓存退化与冗余开销**（`tracker/phase_registration.py` + `tracker/temporal_assembler.py`）：
+     - `751×501` 下采样至 `384×256` 恰好满足 `getOptimalDFTSize`，此前因 `padded=False` 导致 `PhaseRegistration` 完全跳过频谱缓存（`cache_len=0`）并回退原生 `cv2.phaseCorrelate`（反复原地乘汉宁窗污染历史帧）。新增 `allow_cache_unpadded=True` 与 `float32` 向量化幅值计算，并将绿准心检测与 `TELEA` 修补前移到单次 `resize` 之前、用紧凑 bbox 替代全图 `warpAffine` 与 `dilate(15×15)`。
+  2. **起跑切换防瞬跳门控**（`tracker/temporal_yolo_tracker.py`）：
+     - 倒计时白块褪色期间，仅接受距当前位置 `≤24 px` 的近邻白点（防止“开始”字幕/闪白反拽）；一旦 YOLO 连续 `≥2` 帧高置信度（`≥0.55`）锁定或离开锚点 `>35 px` 立即结束倒计时。
+  3. **双机光标遥测回写**（`tools/web_gui_server.py` + `tools/remote_override.py`）：
+     - 双机模式下把 `RemoteOverrideController.status()` 的 `target`、`cursor`/`est_cursor`、`obs_age_ms`、`gain_x/y`、`last_drift_px`、`in_hold`、拟人状态完整写入 `session_*.jsonl` 的 `motion` 字段（解决此前 `cursor_point` 为空的问题）。
+  4. **融入 6 份真人连续跟靶轨迹标定的 4 项拟人特性**（`outputs/human/human_pursuit_profile.json`，标定自 `rec_20261202_200844~201053.jsonl` 共 88.4s / 6,341 事件：`submovement_interval p50=0.440s`、`event_dt p10/p50/p90=3.93/7.94/20.29ms`、`step_10ms p99=11.0px`）：
+     - 目标急转/折返（`>60°`）触发 `human_reversal_lag_s=0.085`（±25%，叠加 80ms 硬件延迟 ≈ 140~190ms 真实反应时间）柔和惯性过渡；
+     - `human_aim_drift_px=11.0` 内圈低频慢漫游（1.1~2.4s，误差 `>38px` 自动归零）；
+     - 0.32~0.72s 子运动呼吸增益（`0.80~1.16×`，误差 `>30px` 自动收紧回全增益）；
+     - `human_cadence_jitter=0.16` 发包周期微抖动（8.4~11.6ms 截断高斯，打散 10.00ms 固定频率特征）。
+- 验证结果：
+  - `TemporalAssembler.push_and_assemble`（`751×501`）：`mean 9.26 → 3.56 ms`（`p50=3.31 ms`，提速 2.6×，`cache_len=10`）；
+  - 真实视频全链路基准（`Desktop 2026.11.04 - 09.29.00.02`, `cv2_threads=1`, 388 帧）：`reg_ms mean=6.68 / p50=6.58 ms`（较 11:32 实测 `15.32 ms` 降 56.4%）、`total_ms mean=16.10 ms`（**`est_fps=62.1 FPS`**）、180 帧 `TRACK` 段 **`jumps>25px=0`**、`jitter p50=0.92 px / mean=1.27 px`；
+  - 80ms 双机延迟反弹折返 A/B 仿真（12s + 50Hz 1.8px 噪声）：开启拟人后 `err mean=14.4 px (vs 13.7px)`、`≤30px=99.9% / ≤50px=100.0%`、反转率 **`0.00%`**、发包间隔 `p10/p50/p90=8.9/10.0/11.1 ms`；
+  - 单元测试 **98/98 全绿**。
+
+
+---
+
+## D-059：根治开局“开始”白字吸偏 + 实机 100ms 延迟对齐消晃 + 三指针热点 + 双机结算弹窗拟人按 ESC 关闭
+- 日期：2026-12-10
+- 状态：生效（101/101 单测 + `maple` 端 `key_tap` 10/10 单测与边界扫描全绿；真机联调待重启双端验证）
+- 根因（`session_20261210_132041_1` 798 帧实机光标遥测）：
+  1. **开局 2.61~2.79s 跑偏 174→317 px**：倒计时白块褪色瞬间，上方“1/开始”纯白发光大字侵入 `_find_countdown_white_point` 的 `2.2 * target_radius` 搜索窗，滚雪球将质心一路吸到 `(687, 196)`；
+  2. **中途周期性晃动（8-9s / 17-18s 反转率 23.5%）**：421 点延迟扫频拟合真实 Smith 延迟最低谷为 **`L=100 ms`**（原 `80 ms` 致 `drift` 达 `20~35 px`）；叠加 `vision_period=45ms`（`obs_age p50=48ms`）、`target_smooth=32ms` 放大速度噪声、`feedforward_lead=50ms+80ms` 甩尾过冲、`gain` 在 `[0.73, 1.29]` 乱飘。
+- 决定：
+  1. `tracker/temporal_yolo_tracker.py`：倒计时白点搜索圆心永久锚定初始 `_countdown_anchor`、半径缩至 `1.35 * target_radius`、偏离 `>28 px` 直接拒收；
+  2. `tools/remote_override.py` + `web_settings.json` + `input_controller.py` + `web_gui_server.py`：锁定 `hardware_latency_s=0.100`、`vision_period_s=0.025`（40Hz 视觉）、`kp=7.2`、`vel_tau_s=0.045`、`feedforward_lead_s=0.025`（上限 `24 px`）、`target_smooth_s=0.055`、`drift_corr_gain=0.35`（限幅 `±30 px`）、`human_aim_drift_px=7.0`；增益窗口提至 `≥24 count / EMA=0.12 / [0.75, 4.5]`；`assets/cursors/` 三张指针按几何分热点：`38×38` 绿准心 `(19,19)`、`28×21` 手掌 `(3,3)`、`18×12` 系统小箭头 `Mobile_cursor_2.png` `(1,1)`；
+  3. **测谎结算弹窗自动按 ESC 关闭**：从拆包素材拷贝 `UIAdmin0_pass/1_neutral/2_fail.png` 至 `assets/confirm_dialog/`，新增 `tracker/result_dialog_detector.py`；`maple` 端 `src/net/override_server.py`（已同步 `1af7275`）与 `mouse games` 端 `tools/override_client.py` 打通 `op: "key_tap"` 硬件键盘协议；测谎结束后由 `web_gui_server.py` 非阻塞保持接管最多 `6.5 s`，连续 2 帧检出管理员弹窗后以截断高斯拟人延迟 `1.15~1.85 s` 发送硬件 `ESC`（驻留 `58~108 ms`），确认弹窗消失后释放接管；
+  4. 清理 `mouse games` 根目录 `236` 个空目录（235 个 `tmp*` + `torchinductor_admin`）及 `462` 个单测遗留 `tmp*.json`。
+- 验证：`mouse games` 5 模块 **101/101 全绿**；`maple` `test_c309 + test_c313` **10/10 全绿**、`scan_boundaries.py` **8/8 通过**。
+
+
+---
+
+## D-060：过阻尼消画圈 + 折返滞后冷却 + 低置信飘框阻尼 + 石盘 `dialog_roi` 硬围栏
+- 日期：2026-12-10
+- 状态：生效（实机 2 局原盘 100ms 延迟回放验证 + 102/102 单测全绿）
+- 根因（`session_20261210_133841_1` & `session_20261210_133918_2` 实机回放，开局已 0 跑偏、ESC 关弹窗已生效）：
+  1. **图形内画圈圈**：`vel_tau_s=0.045` + `target_smooth_s=0.055` + `1.0×` 速度前馈造成 100ms 速度相位滞后（目标停稳后虚假 `svx` 仍将光标推过头 `38 px` 再绕圆弧拉回），叠加图形内部 `arc` 切向力与无冷却连环 `in_reversal_lag`（最长连锁 `270 ms`）；
+  2. **偶发偏出测谎框**：`conf=0.21~0.35` 的连续低置信/COAST 飘框将鼠标拽偏 `105~167 px`。
+- 决定（`tools/remote_override.py`、`tools/web_gui_server.py`、`tools/input_controller.py`、`web_settings.json`）：
+  1. **严格过阻尼消画圈**：`kp=8.5`, `vel_tau_s=0.026`（$\zeta=1.06>1.0$）, `target_smooth_s=0.026`, 速度前馈系数降为 `0.60×`（目标刹停零甩尾）, `hold_enter/exit=8/14 px`（HOLD 保持 `0.72×kp`），`arc_max_ratio=0.025` 且仅 `dist>55 px` 大距飞入生效（图形内部零切向力）；
+  2. **折返滞后防连环锁死**：`human_reversal_lag_s=0.055` 加 `0.85 s` 最小冷却且仅 `core_dist<26 px` 生效，`human_aim_drift_px=5.0`；
+  3. **低置信阻尼 + 石盘围栏**：`submit_target(..., confidence, bounds)` 在 `conf<0.42` 偏离高置信锚点 `>38 px` 时以 `0.30` 权重阻尼回拉并衰减速度；目标与预测点严格钳制在石盘 `dialog_roi` 内缩 `14 px` 围栏内。
+- 验证（用 2 局真实目标流 `t≥1.2s` 在精确 100ms 硬件延迟下原盘回放）：
+  - Run 1 (`133841`)：`mean 29.6 → 8.9 px`、`p50 23.4 → 6.0 px`、`max 167.8 → 67.0 px`、`≤30px 61.8% → 95.9%`、`≤70px 92.8% → 100.0%`、`out_of_roi=0`；
+  - Run 2 (`133918`)：`mean 26.3 → 10.6 px`、`p50 23.5 → 8.2 px`、`max 105.8 → 67.2 px`、`≤30px 63.6% → 95.4%`、`≤70px 97.3% → 100.0%`、`out_of_roi=0`；
+  - 单元测试 **102/102 全绿**。
+
+
+---
+
+## D-061：修复 `54×54` 实心准心灰块遮挡真目标退化 + 临界阻尼平滑抗检测微抖
+- 日期：2026-12-10
+- 状态：生效（55/55 核心单测全绿）
+- 根因（`session_20261210_140351_1 / 140431_2 / 140512_3` 对比 `11:32` 基线）：
+  1. D-058 为省全图 warp 将绿色准心屏蔽改为整块 `reticle_bbox + 8px`（`54×54` 实心正方形，3 帧并集 `~70×70`）强填当前灰度，把空心绿准心正中覆盖的真目标中心涂成纯灰洞，致使 `conf_mean` 由 `11:32` 的 `0.782` 跌至 `0.627~0.675`、`tp_rev` 升至 `21.5%~23.1%`；
+  2. D-060 的 `kp=8.5 / vel_tau=26ms / target_smooth=26ms` 在高 `tp_rev` 下过于敏感，把模型微跳直接透传为肉眼可见的小幅晃动。
+- 决定：
+  1. `tracker/temporal_assembler.py`：改为仅存储并平移 `~62×62` 局部像素级布尔掩码（`9×9` 膨胀仅覆盖绿环线条本身），保留准心空心内部 70%+ 真目标彩虹色散，零全图 warp 开销；
+  2. `tools/remote_override.py` + `input_controller.py` + `web_gui_server.py` + `web_settings.json`：调至临界阻尼平衡点（`kp=7.6`, `vel_tau_s=0.036`, `target_smooth_s=0.034`, `drift_corr_gain=0.30`），既不画圈又能滤平目标帧间微抖。
+- 验证：`test_temporal_yolo_tracker + test_remote_override` **55/55 全绿**（含绿准心零假色散测试 `<5.0`）。

@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-09（D-055 附）
+最后更新：2026-12-10（D-061）
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,6 +19,47 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
+- **本轮（2026-12-10，D-061）：修复 `54×54` 实心准心灰块遮挡真目标中心导致置信度掉帧与检测微抖的退化，并微调临界阻尼平滑参数（`kp=7.6 / vel_tau_s=0.036 / target_smooth_s=0.034 / drift_corr_gain=0.30`）；同时核实 `滑鼠001 (1).html` 内嵌原版 `2048×2048` 图集与 70 种图形 / 5 挡位，可直接用于无光标全图形训练扩容与自动化靶场。**
+  - **测试**：`test_temporal_yolo_tracker + test_remote_override` **55/55 全绿**。
+  - **接手第一步**：重启 `启动网页端.cmd` 检验修复准心掩码后的实机丝滑度；若确认要冲刺 70 图形全覆盖，直接基于 `滑鼠001 (1).html` 搭建自动录帧/无光标真值生成器与 5 挡位压测靶场。
+- **上轮（2026-12-10，D-060）：基于 2 局实机日志彻底消除图形内画圈与低置信偏出测谎框（过阻尼直驱 + 折返冷却 + 低置信阻尼 + 石盘硬围栏）。**
+  - **2 局实机原盘 100ms 延迟回放验证（`t≥1.2s`）**：`mean` 由 `29.6 / 26.3 px` 降至 **`8.9 / 10.6 px`**、`max` 由 `167.8 / 105.8 px` 降至 **`67.0 / 67.2 px`**、`≤30px` 由 `61.8% / 63.6%` 跃升至 **`95.9% / 95.4%`**、`≤70px` **`100.0%`**、`out_of_roi=0`。
+  - **测试**：5 模块 **102/102 全绿**。
+  - **接手第一步**：重启 `启动网页端.cmd` 跑 1~2 局真实双机测谎，复核无画圈、零出框手感。
+- **上轮（2026-12-10，D-059）：基于 `13:20` 真实光标遥测根治开局吸偏与中途晃动 + 接入三指针模板 + 打通双机结算弹窗识别与拟人延迟按 ESC 关闭 + 清理 698 个测试垃圾（ESC 自动关闭实机已生效）。**
+  - **开局跑偏与中途晃动修复**：`temporal_yolo_tracker.py` 倒计时白点搜索锚定 `_countdown_anchor`（防上方“1/开始”白字吸偏 317px）；`remote_override.py` 实机 421 点延迟对齐 `hardware_latency_s=0.100`、`vision_period_s=0.025`、`kp=7.2`、`vel_tau_s=0.045`、`feedforward_lead_s=0.025`、`target_smooth_s=0.055`、`drift_corr_gain=0.35`、`human_aim_drift_px=7.0` + 稳健增益窗口；`assets/cursors/` 三张指针分热点（含 `Mobile_cursor_2.png` `18×12` 取 `(1,1)`）。
+  - **结算弹窗自动按 ESC**：新增 `tracker/result_dialog_detector.py`（基于 `assets/confirm_dialog/UIAdmin*.png`），双端打通 `key_tap`（`maple` `override_server.py` 已同步 `1af7275`），测谎结束后非阻塞观察 6.5s，检出弹窗后拟人延迟 `1.15~1.85s` 发硬件 `ESC` 关闭并释放接管。
+  - **测试**：`mouse games` 5 模块 **101/101 全绿**；`maple` `test_c309 + test_c313` **10/10 全绿** + `scan_boundaries.py` 通过。
+  - **接手第一步**：重启 `maple` 端与 `mouse games\启动网页端.cmd` 跑一局真实双机测谎，核验开局零跑偏、跟手防晃效果及结算弹窗拟人按 ESC 自动关闭。
+- **上轮（2026-12-10，D-058）：识别提速至 62 FPS（修复 384×256 相位零缓存退化）+ 起跑防瞬跳 + 双机光标遥测回写 + 基于 6 份真人轨迹标定的双环拟人模型落地。**
+  - **配准提速 & 起跑门控**：`PhaseRegistration` 新增 `allow_cache_unpadded=True` + `float32` 向量化，`TemporalAssembler` 省去重复 resize 与全图 green mask warp/dilate；`751×501` 下 `push_and_assemble` 从 `9.26 → 3.56 ms`，完整真实视频（`cv2_threads=1`）`reg_ms=6.68 ms`、`total_ms=16.10 ms`（`est_fps=62.1 FPS`）、`jumps>25px=0`、`jitter p50=0.92 px`。
+  - **双机光标日志回写**：`web_gui_server.py` 将 `RemoteOverrideController` 的实时 `cursor`/`est_cursor`/`obs_age_ms`/`gain`/`drift_px` 回写至 `session_*.jsonl`。
+  - **真人标定拟人双环**：由 6 份 `12-02` 实录提取 `outputs/human/human_pursuit_profile.json` 并接入 `RemoteOverrideController`（`human_reversal_lag_s=0.085`、`human_aim_drift_px=11.0`、0.32~0.72s 子运动呼吸增益、`human_cadence_jitter=0.16`）；80ms 延迟折返仿真 `err mean=14.4 px`、`≤30px=99.9%`、反转率 `0.00%`、发包间隔 `8.9~11.1 ms`。
+  - **测试**：5 模块共 **98/98 全绿**。
+  - **接手第一步**：重启 `启动网页端.cmd` 跑一局真实双机测谎，核验实时帧率、拟人手感及新 `session_*.jsonl` 中的 `cursor_point` 实测端到端误差。
+- **上轮（2026-12-10，D-057）：双机远程控鼠全面重构为「100 Hz 连续微步平滑输出 + 80 ms Smith 预估器视觉闭环」双环架构并实机压测验收通过，推倒重置全部双机参数。**
+  - **改造要点**（`tools/remote_override.py` + `tools/web_gui_server.py` + `tools/input_controller.py` + `web_settings.json` + `启动网页端.cmd`）：
+    - **双环解耦**：内环 `RemoteMotion100Hz`（100 Hz / 10 ms 节拍 + `timeBeginPeriod(1)`）维护带 32 ms 手腕惯性（`vel_tau_s=0.032`）与小数余量累积的连续速度轨迹，单包锁死 `≤10 count`（实测 `cnt_p50=2.0 / max_cnt=4`），直接把游戏机 Windows 指针曲线从 `2.25×~4.5×` EPP 暴冲压回 **`1.00×` 纯线性区**；外环 `RemoteVisionLoop`（~20 Hz）用 **80 ms Smith 预估器** 将观测光标 `obs(t)` 与 `t - 80ms` 历史预测作差，温和融合漂移并做窗口化线性增益自适应。
+    - **拟人化去晃**：删掉逐拍白噪声法线抖动，改为 `0.45~0.70 s` 慢变同侧浅弧（`arc_max_ratio=0.045`，`≤32px` 归零）+ 滞回伴行带（`hold_enter_px=10 / hold_exit_px=18`）+ α-β 目标滤波（`target_smooth_s=0.032`）。
+    - **多指针资产与热点修复**：新建 `assets/cursors/`（同时放齐 28×21 手掌 `maple_cursor.png` 与 38×38 绿准心 `Mobile_cursor_17.png`）；修复此前对 38×38 对称准心误套 `(3,3)` 指尖偏移的缺陷（现对称准心自动取中心 `(19,19)`、非对称手掌取指尖 `(3,3)`）。
+    - **启动入口**：`启动网页端.cmd` 默认启用 `models\lie_yolo11n_temporal.pt`（`imgsz=640` + `fp16-graph`）。
+  - **游戏机实机压测（`COM3` + UVC 60fps 1366×768，175~225 px/s 圆周目标 + 2.2 px 模拟检测噪声 @ 35 Hz）**：
+    - `kp=9.5 / tau=30ms / lead=55ms`：端到端误差 **`mean=16.8 px / p50=17.1 px / p90=22.5 px / max=27.0 px`**，**`≤30px: 100%` / `≤50px: 100%` / `≤70px: 100%`**；
+    - 流畅度：**真实输出 `98.5 Hz`**（旧版 `16.5 Hz`）、单包 `p50=2.0 / max=4 count`、**方向反转率仅 `0.5%`**、Smith 预估漂移中位数 **`1.5 px`**、在线增益收敛 **`(1.029, 1.000)`**、模板命中 **`95/95`（100%）**。
+  - **测试**：`test_remote_override`（44）+ `test_temporal_yolo_tracker`（5）+ `test_shared_frame_source`（22）+ `test_dialog_close_gate`（6）+ `test_unusable_detections`（19）共 **96/96 全绿**。
+  - **接手第一步**：重启 `启动网页端.cmd` 跑一局真实双机测谎，复核新双环架构在真实测谎对话窗中的跟手顺滑度与命中率。
+- **上轮（2026-12-10，D-056）：落地「背景相位对齐 + 3 通道时序灰度图」范式 + 单类 `YOLO11n` 时序模型 `models/lie_yolo11n_temporal.pt`（5.49 MB / 2.60M 参数），在完全未见真实视频与无准心视频上实现速度提升 1.66~2.09×、抖动下降 35%~58%、无准心盘面跟踪率从 56.9% 跃升至 97.8%。**
+  - **新增模块**：
+    - `tracker/temporal_assembler.py`（`TemporalAssembler`）：按真实毫秒跨度（`100ms / 50ms`，天然跨 15/20/30/60 FPS 自适应）复用 `PhaseRegistration`（支持 `cache_size` 可配）做亚像素背景对齐，拼出 `[aligned(t-100ms), aligned(t-50ms), gray(t)]` 3 通道张量（同步对绿色准心做局域 `TELEA` 修补并三通道中性灰化，消除准心外观捷径与假色散）；另提供去拖尾三帧交集残差 `min(|I(t)-I_50|, |I(t)-I_100|)`。
+    - `tracker/temporal_yolo_tracker.py`（`TemporalYoloTracker`，`temporal-yolo11n-v1`）：继承 `YoloStartupTracker`（保留倒计时白色实体目标锁定），运动期直接喂 3 通道时序图给单类 `YOLO11n`（`imgsz=640` + 复用 `CudaGraphForward`）并经 `MotionDecoder` 因果滤波；`tools/web_gui_server.py` 支持通过网页「选择模型」选中 `models/lie_yolo11n_temporal.pt`（或设 `MINIGAME_TRACKER=temporal-yolo11n`）自动切到时序追踪器，**默认 `lie_yolo11s.pt` 路径与既有配置零破坏**。
+    - `tools/build_temporal_dataset.py` + `tools/train_temporal_yolo.py` + `tools/bench_temporal_vs_legacy.py`：v2 扩容至 **65 段真实 1080p 录屏（60/30/20/15 FPS 步长）+ `分类/photo1` 352 局（确认其全部为 1.7~1.8 FPS，故用于产出 300 张零准心静态石盘硬负样本 + 300 张零准心同材质独立运动合成硬正样本）**，严格按视频切分为 **train `3,158` 张 / val `777` 张**，保留 `#65~#74` 共 10 段视频与 `cycle_00065.avi` 盲测；在 RTX 2060（40 轮 + `cos_lr=True` + 关闭 `hsv_h/hsv_s`）训得 `models/lie_yolo11n_temporal.pt`（v2，5.49 MB，旧 v1 备份为 `lie_yolo11n_temporal_v1.pt`），777 张独立验证集达成 **P=99.0% / R=99.2% / mAP50=0.994 / mAP50-95=0.852**（较 v1 的 `0.816` 提升 `+3.6%`）。
+  - **6 段完全未见盲测视频三方实测（`outputs/temporal_v2_blind_bench.json`，RTX 2060 + `LIE_YOLO_GRAPH=1`）**：
+    - 均值总耗时：`26.5 ms (37.7 FPS)` → **`16.5 ms (60.7 FPS)`**（**+61% FPS**）；
+    - 6 视频均值目标点抖动（D-031 口径）：`3.43 px`（现役）→ `1.70 px`（v1）→ **`1.48 px`（v2，较现役降 57%、较 v1 再降 13%）**；
+    - 难点视频 `Desktop 2026.11.22 - 21.52`：现役 `TRACK=82.0% / jitter=4.79px` → v2 **`TRACK=95.6% / jitter=1.29px`**（抖动降 73%）；
+    - 无准心 `cycle_00065.avi`：现役 `TRACK=56.9%` → v1 `97.8%` → v2 **`98.3%`**（`14.80 ms / 67.6 FPS`）。
+  - **测试**：新增 `tests/test_temporal_yolo_tracker.py`（5 项），与 `test_remote_override` / `test_shared_frame_source` / `test_dialog_close_gate` / `test_unusable_detections` 联合回归 **94/94 全绿（10.359s）**。
+  - **接手第一步**：在网页端「选择模型」切到 `models/lie_yolo11n_temporal.pt`（或在 `启动网页端.cmd` 中设 `MINIGAME_TRACKER=temporal-yolo11n`）做一局游戏机实机测谎验收，确认是否将其设为默认主力模型。
 - **本轮（2026-12-09，D-055 附）：双机模式入口从「自动化与热键配置」移到「目标窗口选择」卡片。**
   纯 DOM 移动（id 全不变），加分隔标题「或改用双机模式」；原因是原位置在第 5 张卡片中后段，用户找不到。
   `web_gui_server.py` 纯 CRLF，用二进制搬运，行尾复核全 CRLF。改动后需重启网页端才生效。

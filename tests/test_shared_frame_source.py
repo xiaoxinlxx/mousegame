@@ -281,5 +281,65 @@ class OpenFrameSourceTests(unittest.TestCase):
         self.assertIsNone(open_frame_source({}, hwnd=0))
 
 
+class LkvmV1StandardLayoutTests(unittest.TestCase):
+    """SKILL.md Phase 1 / maple LkvmShmWriter 标准 LKVM v1 64B 头部（<4sIIIIIIIQQI12x）。"""
+
+    HEADER = struct.Struct("<4sIIIIIIIQQI12x")
+
+    def _make_lkvm_v1(self, w=64, h=64, fmt=1, seq=1, slot=0, pid=12345, val=42):
+        ch = 4 if fmt in (3, 5) else 3
+        slot_size = max(6144, ((w * h * ch + 4095) // 4096) * 4096)
+        buf = bytearray(64 + 2 * slot_size)
+        dlen = w * h * ch
+        self.HEADER.pack_into(buf, 0, b"LKVM", 1, slot_size, slot, w, h, fmt, dlen, seq, 999999, pid)
+        off = 64 + slot * slot_size
+        buf[off : off + dlen] = bytes([val]) * dlen
+        return buf, slot_size
+
+    def test_parses_standard_lkvm_v1_and_reads_bgr(self):
+        buf, slot_size = self._make_lkvm_v1(w=64, h=64, fmt=1, seq=3, slot=1, pid=2222, val=88)
+        lay = parse_layout(buf)
+        self.assertEqual(lay.header_format, "lkvm_v1")
+        self.assertEqual((lay.width, lay.height, lay.channels), (64, 64, 3))
+        self.assertEqual(lay.slot_size, slot_size)
+        reader = SharedFrameReader(buf)
+        frame, seq, torn = reader.read()
+        self.assertFalse(torn)
+        self.assertEqual(seq, 3)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.shape, (64, 64, 3))
+        self.assertTrue(np.all(frame == 88))
+        self.assertEqual(reader.writer_pid, 2222)
+
+    def test_lkvm_v1_writer_pid_zero_signals_closed(self):
+        buf, _ = self._make_lkvm_v1(w=64, h=64, fmt=1, seq=5, slot=0, pid=0, val=10)
+        reader = SharedFrameReader(buf)
+        frame, seq, torn = reader.read()
+        self.assertIsNone(frame)
+        self.assertEqual(seq, 0)
+        self.assertFalse(torn)
+        self.assertTrue(reader.writer_closed)
+
+    def test_lkvm_v1_empty_init_then_first_frame(self):
+        slot_size = max(6144, ((64 * 64 * 3 + 4095) // 4096) * 4096)
+        buf = bytearray(64 + 2 * slot_size)
+        self.HEADER.pack_into(buf, 0, b"LKVM", 1, slot_size, 0, 0, 0, 1, 0, 0, 0, 3333)
+        reader = SharedFrameReader(buf)
+        f0, seq0, torn0 = reader.read()
+        self.assertIsNone(f0)
+        self.assertEqual(seq0, 0)
+        self.assertFalse(torn0)
+
+        # 首帧写入后立刻读出并更新尺寸
+        dlen = 64 * 64 * 3
+        buf[64 : 64 + dlen] = bytes([55]) * dlen
+        self.HEADER.pack_into(buf, 0, b"LKVM", 1, slot_size, 0, 64, 64, 1, dlen, 1, 1000, 3333)
+        f1, seq1, torn1 = reader.read()
+        self.assertFalse(torn1)
+        self.assertEqual(seq1, 1)
+        self.assertEqual(f1.shape, (64, 64, 3))
+        self.assertTrue(np.all(f1 == 55))
+
+
 if __name__ == "__main__":
     unittest.main()
