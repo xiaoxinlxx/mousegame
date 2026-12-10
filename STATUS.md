@@ -3,7 +3,19 @@
 最后更新：2026-12-10
 
 ## 已完成
-### 本次：修复 54×54 实心准心灰块遮挡真目标 + 临界阻尼平滑抗微抖（D-061，2026-12-10）
+### 本次：建立带延迟闭环视觉伺服基准评测脚本并复现 D-061 基线（D-062，2026-12-10）
+- **新增模块（tracking-only，未修改控制器代码）**：`tools/bench_visual_servo.py`（确定性 1 ms 延迟植物 `DelayedCursorPlant` + 7 项标准基准 `step/ramp/sinusoid/circle/random/gain_mismatch/latency_mismatch` + 实机 `session_*.jsonl` 对齐时间轴评测与闭环回放）及 `tests/test_bench_visual_servo.py`（4/4 通过）。
+- **D-061 纯伺服基线（`--no-human`，`L=100ms, infer=0ms`，`outputs/visual_servo_baseline_pure.json`）**：
+  - `step`：`RMSE=56.32 / p90=139.00 / max=160.00 px`，`rise=225.0ms / settle(5%)=415.0ms / overshoot=0.0% / ss_err=5.25px`；
+  - `ramp`（220 px/s）：`RMSE=26.34 / p90=27.34 / max=28.00 px`，`phase_lag=+119.7ms`，`rmse_aligned=0.87px`；
+  - `sinusoid`（0.50 Hz, ±160 px）：`RMSE=50.42 / p90=70.04 / max=74.53 px`，`phase_lag=+132.3ms`（正交 `132.9ms`），`amp_ratio=1.099`，`rmse_aligned=11.54px`；
+  - `circle`（R=130, 0.40 Hz）：`RMSE=44.31 / p90=45.65 / max=46.76 px`，`phase_lag=+129.7ms`，`radial_bias=+8.27px`；
+  - `gain_mismatch`（`(1.8,0.7)→(0.85,1.6)`）：`RMSE=55.83 / Drift95=17.87px`，Phase1 `gain_y=0.70` 因硬编码下限 `0.75` 完全停在 `1.000`（误差 `42.9%`），`gain_x` 4 s 仍未进入 ±10%；Phase2 收敛耗时 `3.78s / 2.90s`；
+  - `latency_mismatch`（真 130 ms vs 标称 100 ms）：`RMSE=49.66 / phase_lag=+136.1ms / radial_bias=+16.20px / Drift95=4.06px`。
+- **实机日志时间轴对齐复核**：`140431_2` `screen RMSE=22.34px / p90=33.22px / phase_lag=170.5ms / rmse_aligned=5.47px`；`140512_3` `screen RMSE=27.68px / p90=40.59px / phase_lag=180.1ms / rmse_aligned=7.05px`（超过 75% 的实机误差来自未补偿的纯相位滞后）。
+- **待确认**：用户确认针对各基准的正式验收指标阈值后，进入延迟补偿与增益自适应优化阶段。
+
+### 上轮：修复 54×54 实心准心灰块遮挡真目标 + 临界阻尼平滑抗微抖（D-061，2026-12-10）
 - **根因（`140351 / 140431 / 140512` 3 局日志，51~56 FPS，第 2 局已达 `≤50px 99.2% / ≤70px 100%`）**：D-058 将准心屏蔽改为实心 `54×54` 矩形填灰，盖住真目标中心导致部分局 `conf_mean` 跌至 `0.63~0.68`、`tp_rev` 升至 `21~23%`，叠加 D-060 的 `26ms` 激进响应透传给鼠标引起肉眼小幅晃动。
 - **修复**：`tracker/temporal_assembler.py` 改为局部像素级绿环掩码（仅涂环线、保留准心空心内部真目标色散，仍零全图 warp）；控鼠调至临界阻尼丝滑平衡点（`kp=7.6 / vel_tau_s=0.036 / target_smooth_s=0.034 / drift_corr_gain=0.30`）。
 - **单测**：`test_temporal_yolo_tracker + test_remote_override` 55/55 全绿。同时核实 `滑鼠001 (1).html` 内嵌原版 `2048×2048` 图形图集与 70 种图形 / 5 难度挡位，可作为无光标真值训练集生成源与自动化靶场。
@@ -21,9 +33,9 @@
   - 适配三指针模板目录 `assets/cursors/`（`38×38` 绿准心 `(19,19)`、`28×21` 手掌 `(3,3)`、`18×12` 系统小箭头 `Mobile_cursor_2.png` `(1,1)`）。
 - **测谎结束结算弹窗识别 + 拟人按 ESC 关闭**：
   - 拷贝拆包管理员头像至 `assets/confirm_dialog/`，新增 `tracker/result_dialog_detector.py`；
-  - 双端打通 `op: "key_tap"`（`maple` `src/net/override_server.py` 转发至 `SerialHidSink.press_key`，已同步 `1af7275`；`mouse games` `tools/override_client.py` + `tools/web_gui_server.py` 测谎结束保留 6.5s 观察窗，检出后截断高斯拟人延迟 `1.15~1.85s` 发硬件 `ESC`，确认消失释放接管）。
-- **目录清理**：清除 `mouse games` 根目录 236 个空目录 + 462 个测试遗留 `tmp*.json`。
-- **验证**：`mouse games` 101/101 全绿；`maple` 10/10 全绿 + `scan_boundaries.py` 通过。**待确认**：重启 `maple` 与 `mouse games` 后实机测谎的起手/跟手稳度与结算弹窗自动按 ESC 关闭表现。
+  - 双端打通 `op: "key_tap"`（`外部发布端` `src/net/override_server.py` 转发至 `SerialHidSink.press_key`，已同步 `1af7275`；`本仓库` `tools/override_client.py` + `tools/web_gui_server.py` 测谎结束保留 6.5s 观察窗，检出后截断高斯拟人延迟 `1.15~1.85s` 发硬件 `ESC`，确认消失释放接管）。
+- **目录清理**：清除 `本仓库` 根目录 236 个空目录 + 462 个测试遗留 `tmp*.json`。
+- **验证**：`本仓库` 101/101 全绿；`外部发布端` 10/10 全绿 + `scan_boundaries.py` 通过。**待确认**：重启 `外部发布端` 与 `本仓库` 后实机测谎的起手/跟手稳度与结算弹窗自动按 ESC 关闭表现。
 
 ### 上轮：背景配准提速 2.6× + 起跑防瞬跳 + 双机光标遥测回写 + 真人 6 局标定拟人双环（D-058，2026-12-10）
 - **配准提速与起跑门控（`tracker/phase_registration.py`、`tracker/temporal_assembler.py`、`tracker/temporal_yolo_tracker.py`）**：修复 `384×256`（`padded=False`）绕过频谱缓存且原地乘窗污染历史帧的缺陷，新增 `allow_cache_unpadded=True` + `float32` 向量化幅值 + 紧凑 bbox 准心屏蔽（省去重复 resize 及全图 warp/dilate）；倒计时褪色期加 `24px` 近邻白点过滤与 YOLO 连续 2 帧锁定即切出。
@@ -55,12 +67,12 @@
 - 顺手修两个洞：① `open_frame_source` 在「双机 + 共享内存打不开 + hwnd>0」时会回退本地抓屏，违反「全程不抓本机窗口」——改为直接返回 `None`；② 勾选开关后帧源不切换——`update_settings` 检测变化，IDLE 立即重建，追踪中只提示。测试 19 + 34 全绿。
 
 ### 上轮：双机硬件模式 —— 共享内存取图 + 24910 NDJSON 接管（D-055）
-- 新增 `tracker/shared_frame_source.py`：读 Windows 命名共享内存 `LocalKVM_Frame_v1`（maple 写入的 1366×768 还原帧）。布局自适应（magic 头 / 裸帧）、**读前读后 seq 一致**才认（`bit1` 时再要求偶数）防撕裂、双缓冲按 slot 取、`stride` 填充与 4 通道取前 3；接口与 `ThreadedWindowCapture` 对齐（`read`/`wait_new_frame`/`close`/`capture_mode`）。
+- 新增 `tracker/shared_frame_source.py`：读 Windows 命名共享内存 `LocalKVM_Frame_v1`（外部发布端写入的 1366×768 还原帧）。布局自适应（magic 头 / 裸帧）、**读前读后 seq 一致**才认（`bit1` 时再要求偶数）防撕裂、双缓冲按 slot 取、`stride` 填充与 4 通道取前 3；接口与 `ThreadedWindowCapture` 对齐（`read`/`wait_new_frame`/`close`/`capture_mode`）。
 - 新增 `tools/override_client.py`：`127.0.0.1:24910` NDJSON，`TCP_NODELAY=1`，严格 `op` 协议（`start`/`heartbeat`/`move_rel`/`mouse_button`/`click`/`end`）。心跳 500 ms 续租 2000 ms TTL；断线重连后**先补 start 再发本条**；`end` 幂等、按住时先补 `up`；`atexit` 兜底。
 - 新增 `tools/remote_override.py`：`locate_cursor`（局部 ROI → 全局模板 0.85 → 多候选/未命中发 `move_rel(24,18)` 走帧差）、`move_to`（`step=min(err×0.72, 80px)`、法线正态抖动、≤3 px 到位、每步等新帧复测）、`click_at`（±3~5 px 截断高斯 + 60~120 ms 随机驻留）。独立工作线程，`submit_target` 非阻塞。
 - 接入：`SettingsManager` 加 15 个 `remote_*` 键（默认全关）；`MouseFollower` 在双机模式下 `update_position`/`_write_cursor` **直接早退，一个 Win32 鼠标 API 都不调**；`web_gui_server.set_target` 改用 `open_frame_source()`，ACTIVE 时把目标交给远程控制器，`/api/status.remote` 暴露状态，网页端加开关 + 地址/端口/模板/阻尼。
 - 验证：新增 `tests/test_shared_frame_source.py`（16）与 `tests/test_remote_override.py`（32，含端到端「共享内存缓冲 → 视觉闭环 → 真实 TCP → 远端光标移动 → 点击」），两模块全绿。全量 `discover -s tests` → **Ran 364**，39 项 ERROR **全部**是沙箱禁止删除临时目录（`PermissionError [WinError 5]`，发生在 `TemporaryDirectory` 的 tearDown，测试体本身通过），与改动无关。
-- **未闭合**：没有 maple 端可测 —— `LocalKVM_Frame_v1` 真实布局、`override_server.py` 的 `ttl_ms` 语义（续租 vs 绝对截止）、`game_type`/`phase` 合法值**待确认**；光标模板需用户提供 PNG（留空只能靠帧差）；指针加速下收敛步数待实机。
+- **未闭合**：没有外部发布端可测 —— `LocalKVM_Frame_v1` 真实布局、`override_server.py` 的 `ttl_ms` 语义（续租 vs 绝对截止）、`game_type`/`phase` 合法值**待确认**；光标模板需用户提供 PNG（留空只能靠帧差）；指针加速下收敛步数待实机。
 - 本地模式未改动：`remote_override_enabled` 默认 `false`；关闭时 `open_frame_source` 逐字等价于原 `ThreadedWindowCapture(hwnd, client_only=True, target_fps)`。
 
 ### 上轮：两局实机 A/B（换 YOLO 权重）—— 差距在帧率与回合，不在模型（D-054）

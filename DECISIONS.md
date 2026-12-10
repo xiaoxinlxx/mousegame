@@ -2155,7 +2155,7 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
 
 ## D-055：双机硬件模式 —— 共享内存取图 + 24910 NDJSON 接管（全程不碰本地 Win32 鼠标）
 
-**需求**（用户原文要点）：让本仓库通过共享内存 `LocalKVM_Frame_v1` 取 maple 写入的
+**需求**（用户原文要点）：让本仓库通过共享内存 `LocalKVM_Frame_v1` 取外部发布端写入的
 1366×768 还原帧，并通过回环 TCP NDJSON（`127.0.0.1:24910`，`TCP_NODELAY=1`）控制**相对**
 鼠标；全程不得调用本地 Win32 鼠标合成 API，也不得抓本地游戏窗口。
 
@@ -2242,7 +2242,7 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
 
 ### 七、未闭合（待实机）
 
-- **没有 maple 端可测**：`LocalKVM_Frame_v1` 的真实布局、`override_server.py` 的 `ttl_ms` 语义
+- **没有外部发布端可测**：`LocalKVM_Frame_v1` 的真实布局、`override_server.py` 的 `ttl_ms` 语义
   （是「续租后有效期」还是「绝对截止」）、`game_type`/`phase` 的合法取值，全部**待确认**。
   当前实现按「收到 heartbeat 就把 TTL 重置为 ttl_ms」理解。
 - **光标模板需要用户提供**：留空时只能靠微动帧差，每步多一次往返且更容易被动画干扰。
@@ -2357,16 +2357,16 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
 
 ## D-059：根治开局“开始”白字吸偏 + 实机 100ms 延迟对齐消晃 + 三指针热点 + 双机结算弹窗拟人按 ESC 关闭
 - 日期：2026-12-10
-- 状态：生效（101/101 单测 + `maple` 端 `key_tap` 10/10 单测与边界扫描全绿；真机联调待重启双端验证）
+- 状态：生效（101/101 单测 + `外部发布端` `key_tap` 10/10 单测与边界扫描全绿；真机联调待重启双端验证）
 - 根因（`session_20261210_132041_1` 798 帧实机光标遥测）：
   1. **开局 2.61~2.79s 跑偏 174→317 px**：倒计时白块褪色瞬间，上方“1/开始”纯白发光大字侵入 `_find_countdown_white_point` 的 `2.2 * target_radius` 搜索窗，滚雪球将质心一路吸到 `(687, 196)`；
   2. **中途周期性晃动（8-9s / 17-18s 反转率 23.5%）**：421 点延迟扫频拟合真实 Smith 延迟最低谷为 **`L=100 ms`**（原 `80 ms` 致 `drift` 达 `20~35 px`）；叠加 `vision_period=45ms`（`obs_age p50=48ms`）、`target_smooth=32ms` 放大速度噪声、`feedforward_lead=50ms+80ms` 甩尾过冲、`gain` 在 `[0.73, 1.29]` 乱飘。
 - 决定：
   1. `tracker/temporal_yolo_tracker.py`：倒计时白点搜索圆心永久锚定初始 `_countdown_anchor`、半径缩至 `1.35 * target_radius`、偏离 `>28 px` 直接拒收；
   2. `tools/remote_override.py` + `web_settings.json` + `input_controller.py` + `web_gui_server.py`：锁定 `hardware_latency_s=0.100`、`vision_period_s=0.025`（40Hz 视觉）、`kp=7.2`、`vel_tau_s=0.045`、`feedforward_lead_s=0.025`（上限 `24 px`）、`target_smooth_s=0.055`、`drift_corr_gain=0.35`（限幅 `±30 px`）、`human_aim_drift_px=7.0`；增益窗口提至 `≥24 count / EMA=0.12 / [0.75, 4.5]`；`assets/cursors/` 三张指针按几何分热点：`38×38` 绿准心 `(19,19)`、`28×21` 手掌 `(3,3)`、`18×12` 系统小箭头 `Mobile_cursor_2.png` `(1,1)`；
-  3. **测谎结算弹窗自动按 ESC 关闭**：从拆包素材拷贝 `UIAdmin0_pass/1_neutral/2_fail.png` 至 `assets/confirm_dialog/`，新增 `tracker/result_dialog_detector.py`；`maple` 端 `src/net/override_server.py`（已同步 `1af7275`）与 `mouse games` 端 `tools/override_client.py` 打通 `op: "key_tap"` 硬件键盘协议；测谎结束后由 `web_gui_server.py` 非阻塞保持接管最多 `6.5 s`，连续 2 帧检出管理员弹窗后以截断高斯拟人延迟 `1.15~1.85 s` 发送硬件 `ESC`（驻留 `58~108 ms`），确认弹窗消失后释放接管；
-  4. 清理 `mouse games` 根目录 `236` 个空目录（235 个 `tmp*` + `torchinductor_admin`）及 `462` 个单测遗留 `tmp*.json`。
-- 验证：`mouse games` 5 模块 **101/101 全绿**；`maple` `test_c309 + test_c313` **10/10 全绿**、`scan_boundaries.py` **8/8 通过**。
+  3. **测谎结算弹窗自动按 ESC 关闭**：从拆包素材拷贝 `UIAdmin0_pass/1_neutral/2_fail.png` 至 `assets/confirm_dialog/`，新增 `tracker/result_dialog_detector.py`；`外部发布端` `src/net/override_server.py`（已同步 `1af7275`）与 `本仓库` 端 `tools/override_client.py` 打通 `op: "key_tap"` 硬件键盘协议；测谎结束后由 `web_gui_server.py` 非阻塞保持接管最多 `6.5 s`，连续 2 帧检出管理员弹窗后以截断高斯拟人延迟 `1.15~1.85 s` 发送硬件 `ESC`（驻留 `58~108 ms`），确认弹窗消失后释放接管；
+  4. 清理 `本仓库` 根目录 `236` 个空目录（235 个 `tmp*` + `torchinductor_admin`）及 `462` 个单测遗留 `tmp*.json`。
+- 验证：`本仓库` 5 模块 **101/101 全绿**；`外部发布端` `test_c309 + test_c313` **10/10 全绿**、`scan_boundaries.py` **8/8 通过**。
 
 
 ---
@@ -2399,3 +2399,20 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   1. `tracker/temporal_assembler.py`：改为仅存储并平移 `~62×62` 局部像素级布尔掩码（`9×9` 膨胀仅覆盖绿环线条本身），保留准心空心内部 70%+ 真目标彩虹色散，零全图 warp 开销；
   2. `tools/remote_override.py` + `input_controller.py` + `web_gui_server.py` + `web_settings.json`：调至临界阻尼平衡点（`kp=7.6`, `vel_tau_s=0.036`, `target_smooth_s=0.034`, `drift_corr_gain=0.30`），既不画圈又能滤平目标帧间微抖。
 - 验证：`test_temporal_yolo_tracker + test_remote_override` **55/55 全绿**（含绿准心零假色散测试 `<5.0`）。
+
+
+---
+
+## D-062：建立带延迟闭环视觉伺服基准评测脚本并复现 D-061 量化基线（tracking-only）
+- 日期：2026-12-10
+- 状态：生效（仅建基准与量化诊断，尚未改动控制器；正式验收阈值待用户确认）
+- 决定：
+  1. 新增 `tools/bench_visual_servo.py`：在确定性 1 ms 步长延迟植物 `DelayedCursorPlant`（精确拆分执行延迟 `act_delay_s` + 采集延迟 `sens_delay_s`、时变增益 `gain_fn`、真实 `matchTemplate` 视觉外环与 100 Hz 微步内环）上运行 `step`、`ramp`、`sinusoid`、`circle`、`random`、`gain_mismatch`、`latency_mismatch` 七项标准视觉伺服基准；
+  2. 统一输出 `RMSE / p90 / max`、时域 L2 子采样相位滞后 `phase_lag_ms`（正弦额外给基频正交解调滞后与幅值比）、去滞后残差 `rmse_aligned_px`、Smith 漂移 `p50/p95`、增益分段收敛时间与误差；同时支持实机 `session_*.jsonl` 对齐屏幕时间轴评测（`--session`）与实机目标轨迹延迟回放（`--replay-session`）；
+  3. 严格限定为 tracking-only 评测，不包含任何点击、按键或交互收尾动作。
+- 原因：
+  - 在优化延迟补偿与增益自适应之前，需要脱离手工观察、可逐毫秒复现的公开标准基准（step/ramp/sinusoid 等）与误差分解工具（区分纯相位滞后误差 vs 振荡/增益失配残差）。
+- 基线数据与根因诊断（D-061 未改动代码，纯伺服 `--no-human`、`L=100ms, infer=0ms`）：
+  1. **延迟补偿存在 ~120–138 ms 残余相位滞后**：`ramp`（220 px/s）`RMSE=26.34 px / phase_lag=+119.7 ms / rmse_aligned=0.87 px`；`sinusoid`（0.50 Hz）`RMSE=50.42 px / phase_lag=+132.3 ms（正交 132.9 ms）/ amp_ratio=1.099 / rmse_aligned=11.54 px`；实机日志 `140431_2` 与 `140512_3` 对齐屏幕时间轴后 `phase_lag=170.5 / 180.1 ms`、`rmse_aligned=5.47 / 7.05 px`（占总 RMSE `22.34 / 27.68 px` 的 75%+）。根因是 Smith 预估器仅消除反馈环内振荡而保留前向纯延迟 `e^{-sL}`，且内环 `ff_vel_gain=0.60` 额外引入 `0.40/kp ≈ 53–73 ms` 稳态滞后，而 `feedforward_lead_s=25 ms`（上限 `18 px`）远不足以抵消。
+  2. **增益自适应存在三处结构性缺陷**：`gain_mismatch`（`(1.80,0.70)→(0.85,1.60)`）中 `gain_y=0.70` 因 `_vision_step` 硬编码下限 `0.75` 完全停在 `1.000`（误差 `42.9%`）；X/Y 共享 `_gain_ref` 互相清零且 `ema=0.12` + `≥24 count` 窗口导致收敛需 `3~4+ s`；增益更新后未对 `_est_history` 中 `[t-L, t]` 在途管线计数重算预测位置，导致 Smith 漂移升至 `Drift95=17.87 px`。
+- 验证：`tests/test_bench_visual_servo.py` **4/4 全绿**；生成基线报告 `outputs/visual_servo_baseline_pure.json` 与 `outputs/visual_servo_baseline_d061.json`。

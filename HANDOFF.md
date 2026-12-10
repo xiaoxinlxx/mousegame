@@ -1,6 +1,8 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-10（D-061）
+最后更新：2026-12-10（D-062）
+
+> **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。
@@ -19,7 +21,13 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-10，D-061）：修复 `54×54` 实心准心灰块遮挡真目标中心导致置信度掉帧与检测微抖的退化，并微调临界阻尼平滑参数（`kp=7.6 / vel_tau_s=0.036 / target_smooth_s=0.034 / drift_corr_gain=0.30`）；同时核实 `滑鼠001 (1).html` 内嵌原版 `2048×2048` 图集与 70 种图形 / 5 挡位，可直接用于无光标全图形训练扩容与自动化靶场。**
+- **本轮（2026-12-10，D-062）：建立带延迟闭环视觉伺服基准评测脚本 `tools/bench_visual_servo.py`（tracking-only）并复现 D-061 量化基线与根因诊断，尚未修改控制器代码。**
+  - **脚本与单测**：`tools/bench_visual_servo.py` + `tests/test_bench_visual_servo.py`（**4/4 全绿**）；基线报告见 `outputs/visual_servo_baseline_pure.json` 与 `outputs/visual_servo_baseline_d061.json`。
+  - **关键量化发现**：
+    1. **延迟补偿缺口**：Smith 预估器目前只做反馈稳定，未补偿前向通道的 ~100 ms 纯滞后，叠加 `ff_vel_gain=0.60` 与仅 `25 ms`（上限 `18 px`）前馈，导致 `ramp` 相位滞后 `+119.7 ms`（`RMSE=26.34 px` 而去滞后残差仅 `0.87 px`）、`sinusoid` `+132.3 ms`（`RMSE=50.42 px`，`amp_ratio=1.099`）、实机日志 `140431/140512` 对齐屏幕时间轴后滞后 `170.5 / 180.1 ms`（去滞后残差仅 `5.47 / 7.05 px`）。
+    2. **增益自适应三处缺陷**：`_vision_step` 硬编码下限 `0.75` 拒收 `<0.75` 增益（`0.70` 永远停在 `1.000`）；X/Y 共享 `_gain_ref` 互相清零且 `ema=0.12` + `≥24 count` 窗口导致收敛需 `3~4+ s`；增益更新后未重算 `_est_history` 在途管线位移，引入 Smith 漂移尖峰（`Drift95=17.87 px`）。
+  - **接手第一步**：等用户确认视觉伺服基准的正式验收阈值（RMSE / p90 / max / phase_lag_ms / 增益收敛时间），再按诊断结果分步优化延迟补偿与增益自适应并用 `bench_visual_servo.py` 做同条件 A/B。
+- **上轮（2026-12-10，D-061）：修复 `54×54` 实心准心灰块遮挡真目标中心导致置信度掉帧与检测微抖的退化，并微调临界阻尼平滑参数（`kp=7.6 / vel_tau_s=0.036 / target_smooth_s=0.034 / drift_corr_gain=0.30`）；同时核实 `滑鼠001 (1).html` 内嵌原版 `2048×2048` 图集与 70 种图形 / 5 挡位，可直接用于无光标全图形训练扩容与自动化靶场。**
   - **测试**：`test_temporal_yolo_tracker + test_remote_override` **55/55 全绿**。
   - **接手第一步**：重启 `启动网页端.cmd` 检验修复准心掩码后的实机丝滑度；若确认要冲刺 70 图形全覆盖，直接基于 `滑鼠001 (1).html` 搭建自动录帧/无光标真值生成器与 5 挡位压测靶场。
 - **上轮（2026-12-10，D-060）：基于 2 局实机日志彻底消除图形内画圈与低置信偏出测谎框（过阻尼直驱 + 折返冷却 + 低置信阻尼 + 石盘硬围栏）。**
@@ -28,9 +36,9 @@
   - **接手第一步**：重启 `启动网页端.cmd` 跑 1~2 局真实双机测谎，复核无画圈、零出框手感。
 - **上轮（2026-12-10，D-059）：基于 `13:20` 真实光标遥测根治开局吸偏与中途晃动 + 接入三指针模板 + 打通双机结算弹窗识别与拟人延迟按 ESC 关闭 + 清理 698 个测试垃圾（ESC 自动关闭实机已生效）。**
   - **开局跑偏与中途晃动修复**：`temporal_yolo_tracker.py` 倒计时白点搜索锚定 `_countdown_anchor`（防上方“1/开始”白字吸偏 317px）；`remote_override.py` 实机 421 点延迟对齐 `hardware_latency_s=0.100`、`vision_period_s=0.025`、`kp=7.2`、`vel_tau_s=0.045`、`feedforward_lead_s=0.025`、`target_smooth_s=0.055`、`drift_corr_gain=0.35`、`human_aim_drift_px=7.0` + 稳健增益窗口；`assets/cursors/` 三张指针分热点（含 `Mobile_cursor_2.png` `18×12` 取 `(1,1)`）。
-  - **结算弹窗自动按 ESC**：新增 `tracker/result_dialog_detector.py`（基于 `assets/confirm_dialog/UIAdmin*.png`），双端打通 `key_tap`（`maple` `override_server.py` 已同步 `1af7275`），测谎结束后非阻塞观察 6.5s，检出弹窗后拟人延迟 `1.15~1.85s` 发硬件 `ESC` 关闭并释放接管。
-  - **测试**：`mouse games` 5 模块 **101/101 全绿**；`maple` `test_c309 + test_c313` **10/10 全绿** + `scan_boundaries.py` 通过。
-  - **接手第一步**：重启 `maple` 端与 `mouse games\启动网页端.cmd` 跑一局真实双机测谎，核验开局零跑偏、跟手防晃效果及结算弹窗拟人按 ESC 自动关闭。
+  - **结算弹窗自动按 ESC**：新增 `tracker/result_dialog_detector.py`（基于 `assets/confirm_dialog/UIAdmin*.png`），双端打通 `key_tap`（`外部发布端` `override_server.py` 已同步 `1af7275`），测谎结束后非阻塞观察 6.5s，检出弹窗后拟人延迟 `1.15~1.85s` 发硬件 `ESC` 关闭并释放接管。
+  - **测试**：`本仓库` 5 模块 **101/101 全绿**；`外部发布端` `test_c309 + test_c313` **10/10 全绿** + `scan_boundaries.py` 通过。
+  - **接手第一步**：重启 `外部发布端`与 `启动网页端.cmd` 跑一局真实双机测谎，核验开局零跑偏、跟手防晃效果及结算弹窗拟人按 ESC 自动关闭。
 - **上轮（2026-12-10，D-058）：识别提速至 62 FPS（修复 384×256 相位零缓存退化）+ 起跑防瞬跳 + 双机光标遥测回写 + 基于 6 份真人轨迹标定的双环拟人模型落地。**
   - **配准提速 & 起跑门控**：`PhaseRegistration` 新增 `allow_cache_unpadded=True` + `float32` 向量化，`TemporalAssembler` 省去重复 resize 与全图 green mask warp/dilate；`751×501` 下 `push_and_assemble` 从 `9.26 → 3.56 ms`，完整真实视频（`cv2_threads=1`）`reg_ms=6.68 ms`、`total_ms=16.10 ms`（`est_fps=62.1 FPS`）、`jumps>25px=0`、`jitter p50=0.92 px`。
   - **双机光标日志回写**：`web_gui_server.py` 将 `RemoteOverrideController` 的实时 `cursor`/`est_cursor`/`obs_age_ms`/`gain`/`drift_px` 回写至 `session_*.jsonl`。
@@ -69,7 +77,7 @@
     `tools/remote_override.py`（模板/帧差定位 + 阻尼闭环 + 截断高斯点击）。
   - 接入只有两处半：`SettingsManager` 加 15 个 `remote_*` 键（默认关）；`MouseFollower` 双机模式早退；
     `web_gui_server` 换 `open_frame_source()` 并把目标交给 `RemoteOverrideController`。
-  - **接手第一件事**：确认 maple 端实际布局与 `ttl_ms` 语义（当前按「收到 heartbeat 就把 TTL 重置」实现）；
+  - **接手第一件事**：确认外部发布端实际布局与 `ttl_ms` 语义（当前按「收到 heartbeat 就把 TTL 重置」实现）；
     把光标模板 PNG 路径填进 `remote_cursor_template`；然后跑一局看 `/api/status.remote` 的
     `frame_source.tear_guard`、`controller.locate_ok/fail`、`client.move_rel`。
   - **本地模式零改动**（开关默认 false，取图工厂关闭时逐字等价原路径）。
