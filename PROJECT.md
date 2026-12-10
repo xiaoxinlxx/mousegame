@@ -50,6 +50,9 @@
   - 移除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 及相关 Web UI/配置键，本地拟人仅保留 `bezier` 后端（关闭拟人仍走即时跟随，双机远程控鼠不受影响）。
   - 修复并跑通 `tools/harvest_html_sim_dataset.py`（补齐水波纹实际 `dt` 对齐与 `TemporalAssembler` 复用），从 `滑鼠001 (1).html` 采集 3,000 张覆盖全部 70 种官方图形 × 5 难度挡位（重点加权 3/4/5 档）的 3 通道时序样本，与现有 `#0~#64` 真实视频 + `photo1` 合流为 `train/temporal_dataset_v3`（`train=5,858 / val=1,077`，严格排除 `#65~#73` 与 `cycle_00065.avi`）。
   - 从 `weights/yolo11n.pt` 训练 45 轮产出候选权重 `models/lie_yolo11n_temporal_v3.pt`（5.49 MB，未覆盖现役 v2），并升级 `tools/bench_temporal_vs_legacy.py` 支持多权重盲测，新增 `tools/eval_html_sim_range.py`（Headless WebGL2 1~5 挡位自动化靶场评测）及 `tests/test_eval_html_sim_range.py`。
+- 双机实机抖动根因修复与抗 UVC 抖动 / 噪声自适应伺服升级（D-065，tracking-only）：
+  - 基于 4 局新实机日志（V3 × 2 + V2 × 2）与 D-060 日志深度归因，证实两模型同现抖动均来自 D-063 控制环的两处实机退化：① 短窗口 RLS（`dt ≥ 48 ms`、`r_eff=3.5`、无符号连错计数）在实机 60 fps UVC `±12~16 ms` 帧到达抖动下引发每局 ~270 次增益抽风（`gain` 在 `[0.56, 1.52]` 暴跳、单跳达 `0.67`）；② 临界阻尼 `tau=22 ms` 叠加二阶加速度前馈 `sax/say` 将实机 36 FPS YOLO `±2~3 px` 框抖动放大透传至 100 Hz 鼠标输出（方向反向率由 D-060 的 `4.5%` 升至 `16.4%~17.9%`）。
+  - 改造 `tools/remote_override.py` 与 `tools/web_gui_server.py`：① RLS 增益估计改为稳态长窗口（`dt ≥ 145 ms, |dc| ≥ 12`）、速度相关时序抖动方差 `sigma_px = 3.5 + 0.018*v_obs`、带符号连续同向 + Smith 漂移一致性门控（仅确认真增益阶跃时加速收敛）；② `submit_target` 新增二阶差分在线目标噪声底估计 `_target_noise_px`，干净轨迹保留满带宽二阶前馈，实机 YOLO 框抖动时自动门控衰减二阶加速度项并平滑放大滤波/手腕惯性时间常数；③ 在线延迟估计增加增益大跳变期保护与单步 `≤12 ms` 限幅；④ 会话遥测 `motion_params` 新增 `est_latency_ms` 与 `target_noise_px`；`tests/test_bench_visual_servo.py` 新增 UVC 抖动免疫与噪声目标平滑回归单测。
 
 ## 验收标准
 ### 已明确

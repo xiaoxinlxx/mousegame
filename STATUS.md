@@ -3,7 +3,21 @@
 最后更新：2026-12-10
 
 ## 已完成
-### 本次：移除 `abcurves` / `damped` 模式 + 3,000 张 HTML 合成合流训练 v3 候选模型 + HTML 自动化靶场评测（D-064，2026-12-10）
+### 本次：根治双机实机高频抖动（抗 UVC 抖动 RLS 增益 + 在线目标噪声自适应滤波与二阶加速度门控，D-065，2026-12-10）
+- **根因定位（对比 4 局新实机日志 V3 `224435/224504`、V2 `224706/224735` 与平滑基准 D-060 `140431/140512` 稳态段）**：证实 V3 与 V2 同现抖动均来自 **D-063 控制环的两处实机退化，而非模型本身**（事实上 V3 实机 `conf 0.81/0.81, max 66~73px` 较 V2 第 2 局 `conf 0.61, max 226.6px` 更稳）：
+  1. **RLS 增益抽风**：D-063 短窗口（`dt≥48ms, |dc|≥8, r_eff=3.5`）且无符号连错计数在 60 fps UVC `±12~16 ms` 帧到达抖动下触发每局 **`235~279` 次增益跳变**，`gain` 在 **`[0.56, 1.52]`** 剧烈震荡（单跳高达 `0.51~0.68`），同步触发在途重投影瞬移 `_est_pos`，`drf95` 由 `4.3` 恶化至 `7.2~10.1 px`（对比 D-060 `gx=[1.02,1.14]`、仅 18 次更新、单跳 `≤0.021`）。
+  2. **二阶加速度前馈与高带宽放大实机 YOLO 框抖动**：`target_smooth_s=22 ms` 在 36 FPS 下 `α=1-θ²=0.92` 几乎透传全部框抖动，叠加 `raw_ax=(new_vx-vx)/dt` 二阶微分注入高频速度噪声，导致即便是干净局 `224706`（`tp_jit=1.96 px`），光标方向反向率仍由 D-060 的 **`4.5%` 飙升至 `16.4%`（3.6×）**。
+- **核心修复（`tools/remote_override.py` + `tools/web_gui_server.py` + `tests/test_bench_visual_servo.py`）**：
+  1. **抗 UVC 抖动分轴 RLS**：稳态配对窗加长至 `dt≥145 ms, |dc|≥12`（单调比 `≥0.88`、冷却 `105 ms`、稳态步幅 `[0.92, 1.08]`）；引入速度相关 UVC 时序噪声方差 `sigma_px = 3.5 + 0.018*v_obs`；`confirmed_jump` 升级为**带符号连续同向 + 像素残差 `≥6px` + Smith 漂移同向一致性门控**（零均值 UVC 抖动免疫，真增益阶跃仍 `<0.55 s` 极速收敛）；在线延迟估计在增益大跳变后保护 `0.20 s` 且单步 `≤12 ms`。
+  2. **在线目标噪声自适应滤波与二阶加速度门控**：`submit_target` 用二阶差分 `d2_px = 0.5*|Δv_raw|*dt` 估计 `_target_noise_px` 并生成 `noise_blend ∈ [0, 1]`——干净轨迹（`≈0`）零退化保留满带宽与二阶曲率补偿；实机 YOLO 框抖动（`→1`）自动按 `(1-noise_blend)²` 归零二阶加速度项，平滑加厚滤波/手腕惯性（`tau +32ms, vel_tau +22ms`）并温和回调前馈/增益（`lead ×0.72, kp ×0.88`）。
+  3. **遥测补齐**：`status()` 与 `session_*.jsonl` 的 `motion_params` 新增 `est_latency_ms` 与 `target_noise_px`。
+- **同条件 A/B 与全量验证**：
+  - **5 局真实日志带 `±12 ms` UVC 抖动回放（D-063 → D-065）**：`V3/224435` `eJit 4.90→2.34 px (-52%)`、`eRev 11.5%→1.9%`、`cRev 9.0%→2.0%`、`max 78.0→63.3 px`、`gx [0.68,1.38]→[0.95,1.03]`；`V2/224706` `eJit 4.54→2.18 px (-52%)`、`eRev 11.0%→1.5%`、`cRev 7.3%→0.9%`、`max 55.9→39.9 px`、`gx [0.70,1.17]→[0.95,1.03]`；极端 27 组压测（最高 `±24 ms` UVC 抖动 + `1.2 px` 模板噪声）全程零增益暴跳（`gx ∈ [0.87, 1.08]`、`cRev 0.1%~1.6%`）。
+  - **7 项纯伺服基准（`L=100ms, --no-human`）全部达标且多项更优**：`step overshoot=0.0%`、`ramp 3.09px / +13.4ms`、`sinusoid 11.33px / p90=19.58 / +10.1ms`、`circle 4.00px / +1.5ms`、`random 16.79px / p90=18.60 / +9.8ms`、`gain_mismatch p1=[0.27,0.53]s / p2=[0.33,0.20]s / Drift95=3.48px`、`latency_mismatch radial=+6.02px / Drift95=2.50px / Rev=0.00%`。
+  - **全量回归**：`python -m unittest discover -s tests` → **398/398 全绿（32.3s，含新增 D-065 UVC/噪声回归单测）**。
+- **待确认**：重启 `启动网页端.cmd` 在真实双机硬件上复测 V3 与 V2 丝滑度，并确认是否将 V3 设为默认权重。
+
+### 上轮：移除 `abcurves` / `damped` 模式 + 3,000 张 HTML 合成合流训练 v3 候选模型 + HTML 自动化靶场评测（D-064，2026-12-10）
 - **移除 `abcurves` 与 `damped` 本地模式**：删除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 及相关 Web UI 控件与配置键；`tools/input_controller.py` / `tools/motion_backends.py` / `tools/web_gui_server.py` / `tools/compare_motion_modes.py` 精简为仅保留 `bezier` 拟人后端（关闭拟人仍走即时跟随，双机远程模式完全不受影响）。
 - **HTML 合成样本采集与 v3 合流数据集**：修正 `tools/harvest_html_sim_dataset.py` 水波纹实际 `dt` 对齐与 `TemporalAssembler` 复用，从 `滑鼠001 (1).html` 续采补齐至 3,000 张（覆盖全部 70 种官方图形 × 5 挡位，挡位分布 `L1:296 / L2:273 / L3:599 / L4:934 / L5:898`，`skip_reg=0`），与 `#0~#64` 真实视频 + `photo1` 合流为 `train/temporal_dataset_v3`（**`train=5,858 / val=1,077`**，严格排除 `#65~#73` 9 段盲测视频与 `cycle_00065.avi`）。
 - **v3 候选模型训练（从头训练 45 轮，不覆盖现役 v2）**：以 `weights/yolo11n.pt` 为起点（`hsv_h=0.0, hsv_s=0.0, cos_lr=True`）在 RTX 2060 训得 `models/lie_yolo11n_temporal_v3.pt`（5.49 MB），1,077 张混合验证集达成 **`P=98.7% / R=99.4% / mAP50=0.994 / mAP50-95=0.857`**。

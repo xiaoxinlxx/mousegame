@@ -2462,3 +2462,32 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   - **10 段真实盲测视频（`outputs/temporal_v3_blind_bench.json`）**：`v3` `TRACK=99.36%`（与 `v2` `99.35%` 持平微升，耗时均为 `13.4 ms / 74.5 FPS`），均值抖动 `2.03 px`（较 `v2` `1.50 px` 略升 `0.53 px`，仍大幅优于 `legacy` `3.46 px`）；
   - **HTML 1~5 档全 70 图形靶场（`outputs/html_sim_range_v2_vs_v3.json`）**：`v3` 相比 `v2` 实现断层提升——`TRACK 96.07% → 99.93%`、`hit@25 86.93% → 99.57%`、`hit@15 75.14% → 97.29%`、`err_mean 9.74 → 3.41 px`（3 档水波纹 `hit@15` `58.57% → 98.93%`，5 档 `100.0% / err_p50=1.35 px`）；纯水波纹空盘低置信误报率两者相近（`38.79% vs 38.18%`）；
   - **全量回归**：`python -m unittest discover -s tests` **397/397 全绿（33.6s）**。
+
+
+---
+
+## D-065：根治双机实机高频抖动 —— 抗 UVC 抖动分轴 RLS 增益估计 + 在线目标噪声自适应滤波与二阶加速度门控
+- 日期：2026-12-10
+- 状态：生效（全部 D-063 基准红线、新增 UVC/噪声回归单测及全量单测全绿；待用户重启实机复核手感）
+- 现象与量化归因（用户实测 V3 × 2 与 V2 × 2 均较 D-060 明显发抖）：
+  - 对比 4 局新实机日志（`224435 / 224504` V3、`224706 / 224735` V2）与平滑基准 D-060（`140431 / 140512`）稳态段（`f[130:]`），**证实抖动根源在 D-063 控制环而非 V3/V2 模型**（同条件下 V3 置信度与最大误差还更稳：`conf 0.81/0.81, max 66~73px` vs V2 第 2 局 `conf 0.61, max 226.6px`）：
+    1. **RLS 增益在实机 UVC 帧到达抖动下剧烈抽风**：D-060 `gx=[1.02, 1.14]`（18 次更新，单跳最大 `0.021`）、`drf95=4.3 px`；而 D-063 4 局全部出现 **`235~279` 次增益跳变、`gain` 在 `[0.56, 1.52]` 震荡、单跳高达 `0.51~0.68`、`drf95=7.2~10.1 px`**。根因是 `dt_pair ≥ 48 ms`、`|dc| ≥ 8` 与 `r_eff=3.5` 对 60 fps UVC `±12~16 ms` 帧到达时间戳抖动过于敏感（`16/48=33%` 相对假误差），且 `_gain_mismatch_streak` 未校验同号，交替正负抖动反复唤醒 `confirmed_jump`（`±45%` 步幅 + 在途重投影瞬移 `_est_pos`）。
+    2. **二阶加速度前馈 + 过高带宽放大实机 YOLO 框抖动**：即便是目标最干净的 `224706`（`tp_jit=1.96 px`，与 D-060 `140431` 的 `1.79 px` 基本一致），`est_jit` 仍从 `1.20` 飙升至 `3.08 px`、光标方向反向率 `cur_rev` 从 **`4.5%` 飙升至 `16.4%`（3.6 倍）**。根因是 `target_smooth_s=22 ms` 在 36 FPS 下临界阻尼 `α = 1 - θ² = 0.92` 几乎透传全部框抖动，再经 `raw_ax = (new_vx - vx)/dt` 二阶微分放大后乘以 `acc_vel_t ≈ 0.14 s` 注入大量高频速度噪声。
+- 决定（`tools/remote_override.py` + `tools/web_gui_server.py` + `tests/test_bench_visual_servo.py`）：
+  1. **抗 UVC 抖动分轴 RLS 增益估计**：
+     - 稳态配对窗口加长至 `dt_pair ≥ 145 ms`（`|dc| ≥ 12` 或 `|dc| ≥ 9 且 |do| ≥ 24`、单调比 `≥ 0.88`、冷却 `105 ms`、单步限幅 `[0.92, 1.08]`、死区 `0.004`），将 `±15 ms` UVC 时序抖动压缩至 `<10%`；
+     - 测量方差引入速度相关时序抖动项 `sigma_px = 3.5 + 0.018 * v_obs`（`r_base = sigma_px²`）；
+     - `confirmed_jump` 改为**带符号连续 2 次同向 `rel_err > 0.25`** 且**必须通过像素残差 `|err_px| ≥ 6.0` + Smith 漂移同向一致性（`|axis_drift| ≥ 4.5` 且 `axis_drift * err_px > 0`）门控**：零均值 UVC 抖动即使放大至 `±24 ms` 也不会误触发，而真实增益阶跃（`gain_mismatch`）依然在 `0.20~0.53 s` 内快速收敛；
+     - 在线延迟估计在增益大跳变（`>20%`）后短暂暂停 `0.20 s` 且单步限幅 `≤ 12 ms`，杜绝增益跳变污染延迟估计。
+  2. **在线目标噪声自适应滤波与二阶加速度门控**：
+     - 在 `submit_target` 用二阶速度差分折算单帧像素扰动 `d2_px = 0.5 * |Δv_raw| * dt` 维护噪声底 EMA `_target_noise_px`（匀速斜坡=0、干净 0.5 Hz 圆周 `≈0.15~0.35 px`、实机 YOLO 框抖动 `≈1.5~4.5 px`），映射平滑混合因子 `noise_blend = clamp((_target_noise_px - 0.55) / 1.25, 0, 1)`；
+     - 干净轨迹（`noise_blend ≈ 0`）：保持全部 D-063 高带宽与二阶曲率补偿，所有视觉伺服基准指标零退化；
+     - 实机噪声目标（`noise_blend → 1`）：二阶加速度项按 `(1 - noise_blend)²` 自动衰减归零，同步平滑放大目标滤波常数 `tau_eff = target_smooth_s + 0.032*noise_blend` 与手腕惯性 `vel_tau_eff = vel_tau_s + 0.022*noise_blend`，温和回调前馈提前量（`×(1 - 0.28*noise_blend)`）与 `kp`（`×(1 - 0.12*noise_blend)`），恢复并超越 D-060 的丝滑跟手度。
+  3. **遥测补齐与回归锁定**：`status()` 与 `web_gui_server.py` `motion_params` 补录 `est_latency_ms`、`target_noise_px`；`tests/test_bench_visual_servo.py` 新增 `test_uvc_frame_jitter_immunity_and_noisy_target_smoothness` 回归单测。
+- 验证结果：
+  - **5 局真实日志带 `±12 ms` UVC 抖动同条件回放 A/B（D-063 → D-065）**：
+    - `V3/224435`：`eJit 4.90 → 2.34 px (-52%)`、`eRev 11.5% → 1.9%`、`cRev 9.0% → 2.0%`、`max 78.0 → 63.3 px`、`drf95 4.9 → 2.8 px`、`gx [0.68,1.38] (maxD=0.496) → [0.95,1.03] (maxD=0.020)`；
+    - `V2/224706`：`eJit 4.54 → 2.18 px (-52%)`、`eRev 11.0% → 1.5%`、`cRev 7.3% → 0.9%`、`max 55.9 → 39.9 px`、`RMSE 15.0 → 14.9 px`、`gx [0.70,1.17] → [0.95,1.03]`；
+    - 极端 27 组压测（最高 `±24 ms` UVC 抖动 + `1.2 px` 模板噪声）：全程无增益暴跳，`gx` 保持 `[0.87, 1.08]`、`cRev 0.1%~1.6%`。
+  - **7 项纯伺服基准（`L=100ms, --no-human`）全部达标且多项更优**：`step overshoot=0.0%`、`ramp RMSE=3.09 / lag=+13.4ms`、`sinusoid RMSE=11.33 / p90=19.58 / lag=+10.1ms`、`circle RMSE=4.00 / lag=+1.5ms`、`random RMSE=16.79 / p90=18.60 / lag=+9.8ms`、`gain_mismatch p1=[0.27,0.53]s / p2=[0.33,0.20]s / Drift95=3.48px`、`latency_mismatch radial=+6.02px / Drift95=2.50px / Rev=0.00%`；
+  - **全量回归**：`python -m unittest discover -s tests` **398/398 全绿（32.3s，含新增 UVC 抖动与噪声目标平滑回归单测）**。

@@ -267,13 +267,15 @@ class RemoteOverrideController:
         self._vision_thread: threading.Thread | None = None  # 外环视觉闭环线程
         self._active = False
 
-        # 目标滤波状态（α-β 滤波器 + 低置信保护 + 石盘安全围栏）
+        # 目标滤波状态（α-β 滤波器 + 噪声自适应门控 + 低置信保护 + 石盘安全围栏）
         self._target: tuple[float, float] | None = None
         self._smooth_target: tuple[float, float] | None = None
         self._high_conf_anchor: tuple[float, float] | None = None
         self._target_bounds: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1)
         self._target_vel: tuple[float, float] = (0.0, 0.0)
         self._target_acc: tuple[float, float] = (0.0, 0.0)
+        self._prev_inst_vel: tuple[float, float] | None = None
+        self._target_noise_px: float = 0.0
         self._target_ts: float = 0.0
         self._target_seq = 0
         self._want_click = False
@@ -289,12 +291,13 @@ class RemoteOverrideController:
         self._est_history: deque[tuple[float, float, float, int, int, int, int]] = deque(maxlen=256)
         # 独立分轴 RLS 增益估计状态 + 滑动观测环 + 在线延迟估计状态
         self._gain_rls_p: list[float] = [0.02, 0.02]
-        self._gain_mismatch_streak: list[int] = [0, 0]
+        self._gain_mismatch_streak: list[int] = [0, 0]  # 带符号连续同向大误差计数
         self._gain_last_upd: list[float] = [-1e9, -1e9]
         # 条目：(t_obs, obs_x, obs_y, del_cx, del_cy, del_acx, del_acy)
-        self._obs_ring: deque[tuple[float, float, float, float, float, float, float]] = deque(maxlen=40)
+        self._obs_ring: deque[tuple[float, float, float, float, float, float, float]] = deque(maxlen=48)
         self._lat_obs_ring: deque[tuple[float, float, float]] = deque(maxlen=28)
         self._last_lat_upd_ts: float = -1e9
+        self._last_gain_jump_ts: float = -1e9
         self._drift_ema: list[float] = [0.0, 0.0]
         # 前馈方向一致性门控 [0, 1]（平滑运动=1.0 零滞后，急折返/阶跃迅速降权防过冲）
         self._ff_coherence: float = 1.0
@@ -877,8 +880,11 @@ class RemoteOverrideController:
             self._obs_ring.clear()
             self._lat_obs_ring.clear()
             self._last_lat_upd_ts = now
+            self._last_gain_jump_ts = -1e9
             self._drift_ema = [0.0, 0.0]
             self._target_acc = (0.0, 0.0)
+            self._prev_inst_vel = None
+            self._target_noise_px = 0.0
             self._ff_coherence = 1.0
             self._in_hold = False
             self._consec_locate_fail = 0
@@ -1001,6 +1007,7 @@ class RemoteOverrideController:
                 self._smooth_target = (nx, ny)
                 self._target_vel = (0.0, 0.0)
                 self._target_acc = (0.0, 0.0)
+                self._prev_inst_vel = None
                 self._ff_coherence = 0.0
             else:
                 dt = max(0.005, min(0.25, now - self._target_ts))
@@ -1023,71 +1030,86 @@ class RemoteOverrideController:
                     self._smooth_target = (nx, ny)
                     self._target_vel = (0.0, 0.0)
                     self._target_acc = (0.0, 0.0)
+                    self._prev_inst_vel = None
                     self._ff_coherence = 0.0
-                elif rmag >= 1.2 or prev_spd > 25.0:
-                    # 前馈方向一致性门控：平滑运动迅速恢复至 1.0，急折返/急刹立刻降权防甩飞
-                    coh_target = 1.0
-                    if prev_spd > 45.0 and inst_spd > 45.0:
-                        cos_align = (inst_vx * vx + inst_vy * vy) / (inst_spd * prev_spd)
-                        if cos_align < 0.35:
-                            coh_target = max(0.0, (cos_align + 0.35) / 0.70)
-                    elif prev_spd > 65.0 and inst_spd < 0.30 * prev_spd:
-                        coh_target = 0.25
-                    if low_conf:
-                        coh_target *= 0.45
-                    coh_tau = 0.018 if coh_target < self._ff_coherence else 0.085
-                    coh_a = 1.0 - math.exp(-dt / coh_tau)
-                    self._ff_coherence += coh_a * (coh_target - self._ff_coherence)
-
-                    # 临界阻尼 α-β 滤波（双实极点 θ = exp(-dt/τ)，零谐振峰、无过冲放大）
-                    tau = self.target_smooth_s
-                    if tau <= 1e-4:
-                        alpha, beta = 1.0, 1.0
-                    else:
-                        theta = math.exp(-dt / tau)
-                        alpha = max(0.25, min(1.0, 1.0 - theta * theta))
-                        beta = (1.0 - theta) * (1.0 - theta)
-                    if low_conf:
-                        alpha *= 0.55
-                        beta *= 0.45
-                    new_sx = px + alpha * rx
-                    new_sy = py + alpha * ry
-                    new_vx = vx + (beta / dt) * rx
-                    new_vy = vy + (beta / dt) * ry
-                    if low_conf:
-                        new_vx *= 0.65
-                        new_vy *= 0.65
-                    spd = math.hypot(new_vx, new_vy)
-                    if spd > DEFAULT_MAX_TARGET_SPEED_PX_S:
-                        sc = DEFAULT_MAX_TARGET_SPEED_PX_S / spd
-                        new_vx *= sc
-                        new_vy *= sc
-
-                    # 低通平滑加速度（抑制曲线切向过冲/正弦幅值放大，且强限幅抗噪声）
-                    raw_ax = (new_vx - vx) / dt
-                    raw_ay = (new_vy - vy) / dt
-                    acc_a = 1.0 - math.exp(-dt / 0.048)
-                    new_ax = ax_t + acc_a * (raw_ax - ax_t)
-                    new_ay = ay_t + acc_a * (raw_ay - ay_t)
-                    if low_conf or coh_target < 0.5:
-                        new_ax *= 0.4
-                        new_ay *= 0.4
-                    amag = math.hypot(new_ax, new_ay)
-                    max_acc = 2200.0
-                    if amag > max_acc:
-                        sc_a = max_acc / amag
-                        new_ax *= sc_a
-                        new_ay *= sc_a
-
-                    self._smooth_target = (new_sx, new_sy)
-                    self._target_vel = (new_vx, new_vy)
-                    self._target_acc = (new_ax, new_ay)
                 else:
-                    # 目标静止小噪声：速度与加速度平滑归零
-                    decay = math.exp(-dt / 0.04)
-                    self._target_vel = (vx * decay, vy * decay)
-                    self._target_acc = (ax_t * decay, ay_t * decay)
-                    self._ff_coherence *= math.exp(-dt / 0.06)
+                    # 在线估计检测二阶抖动噪声底：匀速斜坡=0、干净0.5Hz圆周≈0.15~0.35px、实机YOLO框抖动≈1.5~4.5px
+                    if self._prev_inst_vel is not None:
+                        d2_px = 0.5 * math.hypot(
+                            inst_vx - self._prev_inst_vel[0],
+                            inst_vy - self._prev_inst_vel[1],
+                        ) * dt
+                        noise_sample = min(6.0, d2_px)
+                        n_tau = 0.18 if noise_sample > self._target_noise_px else 0.45
+                        na = 1.0 - math.exp(-dt / n_tau)
+                        self._target_noise_px += na * (noise_sample - self._target_noise_px)
+                    self._prev_inst_vel = (inst_vx, inst_vy)
+                    noise_blend = max(0.0, min(1.0, (self._target_noise_px - 0.55) / 1.25))
+
+                    if rmag >= (1.2 + 0.8 * noise_blend) or prev_spd > 25.0:
+                        # 前馈方向一致性门控：平滑运动迅速恢复至 1.0，急折返/急刹立刻降权防甩飞
+                        coh_target = 1.0
+                        if prev_spd > 45.0 and inst_spd > 45.0:
+                            cos_align = (inst_vx * vx + inst_vy * vy) / (inst_spd * prev_spd)
+                            if cos_align < 0.35:
+                                coh_target = max(0.0, (cos_align + 0.35) / 0.70)
+                        elif prev_spd > 65.0 and inst_spd < 0.30 * prev_spd:
+                            coh_target = 0.25
+                        if low_conf:
+                            coh_target *= 0.45
+                        coh_tau = 0.018 if coh_target < self._ff_coherence else 0.085
+                        coh_a = 1.0 - math.exp(-dt / coh_tau)
+                        self._ff_coherence += coh_a * (coh_target - self._ff_coherence)
+
+                        # 噪声自适应临界阻尼 α-β 滤波：干净轨迹低滞后，实机 YOLO 抖动自动加厚滤波带宽
+                        tau = self.target_smooth_s + 0.032 * noise_blend
+                        if tau <= 1e-4:
+                            alpha, beta = 1.0, 1.0
+                        else:
+                            theta = math.exp(-dt / tau)
+                            alpha = max(0.25, min(1.0, 1.0 - theta * theta))
+                            beta = (1.0 - theta) * (1.0 - theta)
+                        if low_conf:
+                            alpha *= 0.55
+                            beta *= 0.45
+                        new_sx = px + alpha * rx
+                        new_sy = py + alpha * ry
+                        new_vx = vx + (beta / dt) * rx
+                        new_vy = vy + (beta / dt) * ry
+                        if low_conf:
+                            new_vx *= 0.65
+                            new_vy *= 0.65
+                        spd = math.hypot(new_vx, new_vy)
+                        if spd > DEFAULT_MAX_TARGET_SPEED_PX_S:
+                            sc = DEFAULT_MAX_TARGET_SPEED_PX_S / spd
+                            new_vx *= sc
+                            new_vy *= sc
+
+                        # 低通平滑加速度（仅在干净低噪轨迹生效；噪声高时门控抑制，杜绝二阶微分放大框抖动）
+                        raw_ax = (new_vx - vx) / dt
+                        raw_ay = (new_vy - vy) / dt
+                        acc_a = 1.0 - math.exp(-dt / 0.048)
+                        new_ax = ax_t + acc_a * (raw_ax - ax_t)
+                        new_ay = ay_t + acc_a * (raw_ay - ay_t)
+                        if low_conf or coh_target < 0.5:
+                            new_ax *= 0.4
+                            new_ay *= 0.4
+                        amag = math.hypot(new_ax, new_ay)
+                        max_acc = 2200.0
+                        if amag > max_acc:
+                            sc_a = max_acc / amag
+                            new_ax *= sc_a
+                            new_ay *= sc_a
+
+                        self._smooth_target = (new_sx, new_sy)
+                        self._target_vel = (new_vx, new_vy)
+                        self._target_acc = (new_ax, new_ay)
+                    else:
+                        # 目标静止小噪声：速度与加速度平滑归零
+                        decay = math.exp(-dt / 0.04)
+                        self._target_vel = (vx * decay, vy * decay)
+                        self._target_acc = (ax_t * decay, ay_t * decay)
+                        self._ff_coherence *= math.exp(-dt / 0.06)
 
             self._target = (nx, ny)
             self._target_ts = now
@@ -1162,6 +1184,8 @@ class RemoteOverrideController:
         t_obs: float,
         obs_x: float,
         obs_y: float,
+        est_dx: float,
+        est_dy: float,
         del_cx: float,
         del_cy: float,
         del_acx: float,
@@ -1169,35 +1193,64 @@ class RemoteOverrideController:
         fw: int,
         fh: int,
     ) -> None:
-        """独立分轴遗忘因子 RLS 增益估计（支持 [0.35, 4.5] + 单调运动门控 + 阶跃方差唤醒 + 在途重投影）。"""
+        """独立分轴抗 UVC 抖动 RLS 增益估计（[0.35, 4.5] + 长窗口单调门控 + 同向漂移一致阶跃确认 + 速度相关方差）。"""
         ring = self._obs_ring
         old_gx, old_gy = self._gain_x, self._gain_y
         cur_obs = (obs_x, obs_y)
+        cur_est = (est_dx, est_dy)
         cur_del = (del_cx, del_cy)
         cur_abs = (del_acx, del_acy)
         gains = [old_gx, old_gy]
 
         for ax in (0, 1):
-            if (t_obs - self._gain_last_upd[ax]) < 0.045:
+            st_abs = abs(self._gain_mismatch_streak[ax])
+            in_jump = st_abs >= 2
+            if in_jump:
+                min_cooldown = 0.045
+                min_dt_pair = 0.055
+                min_mono = 0.80
+                min_dc = 7.0
+                min_dc_hi = 5.0
+                min_do_hi = 14.0
+            elif st_abs == 1:
+                # 首次发现大偏差：保持足够窗口宽度 (>=120ms) 抗 UVC 抖动，同时缩短复核冷却快速确认真阶跃
+                min_cooldown = 0.055
+                min_dt_pair = 0.120
+                min_mono = 0.86
+                min_dc = 11.0
+                min_dc_hi = 8.0
+                min_do_hi = 20.0
+            else:
+                min_cooldown = 0.105
+                min_dt_pair = 0.145
+                min_mono = 0.88
+                min_dc = 12.0
+                min_dc_hi = 9.0
+                min_do_hi = 24.0
+            if (t_obs - self._gain_last_upd[ax]) < min_cooldown:
                 continue
-            # 从近到远寻找最短满足单调且 >= 8 count 的观测锚点
             anchor = None
             for i in range(len(ring) - 1, -1, -1):
                 entry = ring[i]
                 dt_pair = t_obs - entry[0]
-                if dt_pair < 0.048:
+                if dt_pair < min_dt_pair:
                     continue
-                if dt_pair > 0.45:
+                if dt_pair > 0.65:
                     break
                 dc = cur_del[ax] - entry[3 + ax]
                 dpath = cur_abs[ax] - entry[5 + ax]
-                if abs(dc) >= 8.0 and dpath > 1e-6 and (abs(dc) / dpath) >= 0.80:
-                    anchor = (entry[1 + ax], dc)
+                do_cand = cur_obs[ax] - entry[1 + ax]
+                if (
+                    dpath > 1e-6
+                    and (abs(dc) / dpath) >= min_mono
+                    and (abs(dc) >= min_dc or (abs(dc) >= min_dc_hi and abs(do_cand) >= min_do_hi))
+                ):
+                    anchor = (entry[1 + ax], dc, dt_pair)
                     break
             if anchor is None:
                 continue
 
-            obs_ref, dc = anchor
+            obs_ref, dc, dt_pair = anchor
             do = cur_obs[ax] - obs_ref
             if do * dc <= 0.0:
                 continue
@@ -1207,26 +1260,42 @@ class RemoteOverrideController:
 
             g_cur = gains[ax]
             rel_err = abs(g_meas - g_cur) / max(DEFAULT_GAIN_MIN, g_cur)
-            if rel_err > 0.20:
-                self._gain_mismatch_streak[ax] += 1
+            err_px = do - g_cur * dc
+            axis_drift = cur_obs[ax] - cur_est[ax]
+            # 真实增益阶跃必然同时产生：>25% 相对增益误差 + 显著像素残差 + 同向 Smith 漂移；
+            # 实机 ±18~24ms UVC 帧到达抖动为零均值小漂移，天然被漂移一致性门控拦截！
+            drift_consistent = (
+                abs(err_px) >= 6.0
+                and abs(axis_drift) >= 4.5
+                and (axis_drift * err_px) > 0.0
+            )
+            err_sign = 1 if g_meas > g_cur else -1
+            if rel_err > 0.25 and (drift_consistent or in_jump):
+                prev_st = self._gain_mismatch_streak[ax]
+                if prev_st * err_sign > 0:
+                    self._gain_mismatch_streak[ax] = prev_st + err_sign
+                else:
+                    self._gain_mismatch_streak[ax] = err_sign
             else:
                 self._gain_mismatch_streak[ax] = 0
-            confirmed_jump = self._gain_mismatch_streak[ax] >= 2
+            confirmed_jump = abs(self._gain_mismatch_streak[ax]) >= 2
             if confirmed_jump:
-                self._gain_rls_p[ax] = max(self._gain_rls_p[ax], 0.025)
+                self._gain_rls_p[ax] = max(self._gain_rls_p[ax], 0.058)
 
-            lam = 0.80
-            p_pred = min(0.05, self._gain_rls_p[ax] / lam)
-            err_px = do - g_cur * dc
-            # Huber 稳健测量方差：单帧偶发跳点强抑制，连续 2 帧确认的真实增益阶跃迅速放行
+            lam = 0.78 if confirmed_jump else 0.90
+            p_pred = min(0.08, self._gain_rls_p[ax] / lam)
+            # 物理测量方差：包含模板定位底噪 + 实机 UVC ~16ms 帧时间戳抖动带来的速度相关误差
+            v_obs = abs(do) / max(0.06, dt_pair)
+            sigma_px = 3.5 + 0.018 * v_obs
+            r_base = sigma_px * sigma_px
             if confirmed_jump:
                 r_eff = 3.5
-                step_lo, step_hi = 0.55, 1.45
+                step_lo, step_hi = 0.50, 1.60
             else:
-                scale = max(8.0, abs(dc) * g_cur * 0.55)
+                scale = max(10.0, abs(dc) * g_cur * 0.45)
                 excess = max(0.0, abs(err_px) / scale - 1.0)
-                r_eff = 3.5 * (1.0 + excess * excess)
-                step_lo, step_hi = 0.65, 1.35
+                r_eff = r_base * (1.0 + excess * excess)
+                step_lo, step_hi = 0.92, 1.08
             denom = r_eff + dc * dc * p_pred
             k_rls = (p_pred * dc) / max(1e-9, denom)
             g_cand = g_cur + k_rls * err_px
@@ -1234,7 +1303,8 @@ class RemoteOverrideController:
             g_new = max(DEFAULT_GAIN_MIN, min(DEFAULT_GAIN_MAX, g_cand))
             self._gain_rls_p[ax] = max(1e-5, (1.0 - k_rls * dc) * p_pred)
             self._gain_last_upd[ax] = t_obs
-            gains[ax] = g_new
+            if abs(g_new - g_cur) >= 0.004:
+                gains[ax] = g_new
 
         dgx = gains[0] - old_gx
         dgy = gains[1] - old_gy
@@ -1243,17 +1313,26 @@ class RemoteOverrideController:
             self._gain_y = gains[1]
             self.stats["gain_x"] = round(self._gain_x, 3)
             self.stats["gain_y"] = round(self._gain_y, 3)
-            self._reproject_inflight_gain_locked(
-                t_obs - self._est_latency_s, del_cx, del_cy, dgx, dgy, fw, fh
-            )
-            if abs(dgx) > 0.12 * old_gx:
+            if abs(dgx) > 0.025 * old_gx or abs(dgy) > 0.025 * old_gy:
+                self._reproject_inflight_gain_locked(
+                    t_obs - self._est_latency_s, del_cx, del_cy, dgx, dgy, fw, fh
+                )
+            if abs(dgx) > 0.20 * old_gx:
                 self._drift_ema[0] *= 0.35
-            if abs(dgy) > 0.12 * old_gy:
+                self._last_gain_jump_ts = t_obs
+            elif abs(dgx) > 0.12 * old_gx:
+                self._drift_ema[0] *= 0.35
+            if abs(dgy) > 0.20 * old_gy:
+                self._drift_ema[1] *= 0.35
+                self._last_gain_jump_ts = t_obs
+            elif abs(dgy) > 0.12 * old_gy:
                 self._drift_ema[1] *= 0.35
 
     def _update_online_latency_locked(self, t_obs: float) -> None:
         """有界慢速在线延迟估计（[60, 160] ms + 变化率限幅）：分轴去均值归一化互相关，天然对增益失配免疫。"""
         if not self.adaptive_latency or self.hardware_latency_s < 0.030:
+            return
+        if (t_obs - self._last_gain_jump_ts) < 0.20 or max(abs(self._gain_mismatch_streak[0]), abs(self._gain_mismatch_streak[1])) >= 2:
             return
         dt_upd = t_obs - self._last_lat_upd_ts
         if dt_upd < 0.14:
@@ -1353,9 +1432,9 @@ class RemoteOverrideController:
                 l_meas += delta * 0.005
         l_meas = max(lat_lo, min(lat_hi, l_meas))
 
-        # 慢速一阶融合 + 严格变化率限幅（<= 50 ms/s）
-        raw_step = (l_meas - self._est_latency_s) * 0.35
-        max_step = DEFAULT_LATENCY_MAX_RATE_S * min(0.5, dt_upd)
+        # 慢速一阶融合 + 严格变化率限幅（<= 50 ms/s 且单步 <= 12 ms，防增益瞬态误跳同时确保 1.2s 内收敛）
+        raw_step = (l_meas - self._est_latency_s) * 0.42
+        max_step = min(0.012, DEFAULT_LATENCY_MAX_RATE_S * dt_upd)
         step = max(-max_step, min(max_step, raw_step))
         self._est_latency_s = max(lat_lo, min(lat_hi, self._est_latency_s + step))
         self._last_lat_upd_ts = t_obs
@@ -1460,7 +1539,7 @@ class RemoteOverrideController:
             # 先做分轴 RLS 增益自适应与在途管线重投影，再计算残余 Smith 漂移（消除增益跳变引发的伪漂移）
             if self.adaptive_gain and in_bounds:
                 self._update_gain_rls_locked(
-                    t_obs, obs_x, obs_y, del_cx, del_cy, del_acx, del_acy, fw, fh
+                    t_obs, obs_x, obs_y, est_dx, est_dy, del_cx, del_cy, del_acx, del_acy, fw, fh
                 )
                 self._obs_ring.append((t_obs, obs_x, obs_y, del_cx, del_cy, del_acx, del_acy))
                 delayed = self._lookup_delayed_est_locked(t_obs - self._est_latency_s)
@@ -1480,11 +1559,12 @@ class RemoteOverrideController:
                 self._est_vel[1] *= 0.4
                 self._drift_ema = [0.0, 0.0]
             else:
-                alpha_d = 0.70 if drift_mag <= 40.0 else 0.90
+                alpha_d = 0.65 if drift_mag <= 18.0 else 0.88
                 self._drift_ema[0] += alpha_d * (drift_x - self._drift_ema[0])
                 self._drift_ema[1] += alpha_d * (drift_y - self._drift_ema[1])
-                cx_corr = max(-30.0, min(30.0, self._drift_ema[0] * self.drift_corr_gain))
-                cy_corr = max(-30.0, min(30.0, self._drift_ema[1] * self.drift_corr_gain))
+                eff_dg = self.drift_corr_gain if drift_mag <= 18.0 else min(0.65, self.drift_corr_gain * 1.6)
+                cx_corr = max(-30.0, min(30.0, self._drift_ema[0] * eff_dg))
+                cy_corr = max(-30.0, min(30.0, self._drift_ema[1] * eff_dg))
 
             self._est_pos[0] = max(0.0, min(fw - 1.0, self._est_pos[0] + cx_corr))
             self._est_pos[1] = max(0.0, min(fh - 1.0, self._est_pos[1] + cy_corr))
@@ -1535,14 +1615,16 @@ class RemoteOverrideController:
             t_bounds = self._target_bounds
             ff_coh = self._ff_coherence
             lat_delta = self._est_latency_s - self.hardware_latency_s
+            noise_blend = max(0.0, min(1.0, (self._target_noise_px - 0.55) / 1.25))
 
-        # 1) 目标前馈（停更 >0.10s 时平滑衰减，不盲冲）
+        # 1) 目标前馈（停更 >0.10s 时平滑衰减，不盲冲；高检测噪声时自动衰减二阶加速度项防微抖）
         age = max(0.0, now - tts)
         vel_decay = 1.0 if age <= 0.10 else math.exp(-(age - 0.10) / 0.05)
+        acc_clean = (1.0 - noise_blend) * (1.0 - noise_blend)
         svx = vx_t * vel_decay
         svy = vy_t * vel_decay
-        sax = ax_t * vel_decay * ff_coh
-        say = ay_t * vel_decay * ff_coh
+        sax = ax_t * vel_decay * ff_coh * acc_clean
+        say = ay_t * vel_decay * ff_coh * acc_clean
         t_spd = math.hypot(svx, svy)
 
         # 1.5) 真人连续跟靶生理调制（带 0.85s 冷却的折返滞后 + 轻度内圈漫游 + 呼吸增益）
@@ -1595,7 +1677,7 @@ class RemoteOverrideController:
             self._pulse_cur += pa * (self._pulse_target - self._pulse_cur)
             pulse_mult = self._pulse_cur
 
-        eff_lead_s = max(0.0, self.feedforward_lead_s + lat_delta * 0.85)
+        eff_lead_s = max(0.0, self.feedforward_lead_s * (1.0 - 0.28 * noise_blend) + lat_delta * 0.85)
         lead_scale = (0.25 if in_reversal else 1.0) * (0.30 + 0.70 * ff_coh)
         lead_s = (min(0.020, age) + eff_lead_s) * lead_scale
         # 补偿 α-β 速度估计相位滞后 (~1.45 * target_smooth_s) 与二阶曲率，消除圆周外飘与正弦幅值放大
@@ -1683,14 +1765,16 @@ class RemoteOverrideController:
                         self._want_click = False
             return
 
-        # 4) 二自由度过阻尼速度律：跟踪 p_aim 与其导数 v_aim = v + a*(L + tau_vel_lag + tau_v)，精确对消幅值放大与圆周外飘
+        # 4) 二自由度过阻尼速度律：干净轨迹保留高带宽二阶曲率补偿，实机检测抖动时自动过渡为丝滑阻尼手感
         eff_pulse = pulse_mult if core_dist < 26.0 else 1.0
-        kp_eff = (self.kp * 0.82 if self._in_hold else self.kp) * eff_pulse
+        kp_base = self.kp * (1.0 - 0.12 * noise_blend)
+        kp_eff = (kp_base * 0.82 if self._in_hold else kp_base) * eff_pulse
         ff_vel_gain = 0.55 + 0.45 * ff_coh
         if in_reversal and core_dist < 26.0:
             kp_eff *= 0.78
             ff_vel_gain = min(ff_vel_gain, 0.45)
-        acc_vel_t = 1.05 * (lead_s + vel_est_lag_s + self.vel_tau_s)
+        vel_tau_eff = self.vel_tau_s + 0.022 * noise_blend
+        acc_vel_t = 1.05 * (lead_s + vel_est_lag_s + vel_tau_eff)
         acc_vel_x = sax * acc_vel_t
         acc_vel_y = say * acc_vel_t
         acc_vel_mag = math.hypot(acc_vel_x, acc_vel_y)
@@ -1706,8 +1790,8 @@ class RemoteOverrideController:
             v_des_x *= sc
             v_des_y *= sc
 
-        # 4) 物理手腕惯性平滑（一阶速度滤波，彻底消除 10ms 级急折抖动）
-        slew = 1.0 - math.exp(-dt / self.vel_tau_s)
+        # 4) 物理手腕惯性平滑（一阶速度滤波，噪声高时自动加大手腕惯性彻底消除 10ms 级高频微抖）
+        slew = 1.0 - math.exp(-dt / vel_tau_eff)
         nvx = evx + slew * (v_des_x - evx)
         nvy = evy + slew * (v_des_y - evy)
 
@@ -1819,6 +1903,7 @@ class RemoteOverrideController:
                 "max_step_px": self.max_step_px,
                 "settle_px": self.settle_px,
                 "hardware_latency_ms": round(self.hardware_latency_s * 1000.0, 1),
+                "target_noise_px": round(self._target_noise_px, 2),
                 "in_hold": self._in_hold,
                 "human_pursuit_enabled": self.human_pursuit_enabled,
                 "aim_drift_px": round(math.hypot(self._drift_cur[0], self._drift_cur[1]), 1),

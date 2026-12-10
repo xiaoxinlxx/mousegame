@@ -1184,6 +1184,8 @@ class GlobalWebEngine:
                         motion_frame["motion_params"] = {
                             "gain_x": _rst.get("gain_x"),
                             "gain_y": _rst.get("gain_y"),
+                            "est_latency_ms": _rst.get("est_latency_ms"),
+                            "target_noise_px": _rst.get("target_noise_px"),
                             "drift_px": _rst.get("last_drift_px"),
                             "in_hold": _rst.get("in_hold"),
                             "est_cursor": [round(float(_est[0]), 1), round(float(_est[1]), 1)] if _est is not None else None,

@@ -164,6 +164,145 @@ class VisualServoAcceptanceTests(unittest.TestCase):
         self.assertGreaterEqual(r_ramp["final_est_latency_ms"], 90.0)
         self.assertLessEqual(r_ramp["final_est_latency_ms"], 110.0)
 
+    def test_uvc_frame_jitter_immunity_and_noisy_target_smoothness(self):
+        """D-065 回归锁：实机 ±14ms UVC 帧到达抖动不得引发增益抽风，且 YOLO 框抖动时自动抑制微抖与反向折返。"""
+        import random
+        from tools.remote_override import RemoteOverrideController
+
+        params = self._pure_params()
+        rng = random.Random(2026)
+        t_now = [0.0]
+
+        def clock():
+            return t_now[0]
+
+        def sleeper(dt):
+            t_now[0] += float(dt)
+
+        init_cur = (683.0, 384.0)
+        plant = DelayedCursorPlant(
+            init_cursor=init_cur,
+            act_delay_s=0.060,
+            sens_delay_s=0.040,
+            gain_fn=lambda _t: (1.0, 1.0),
+        )
+
+        class _Client:
+            def start(self, **_kw):
+                pass
+
+            def end(self, **_kw):
+                pass
+
+            def move_rel(self, dx, dy):
+                plant.move_rel(int(dx), int(dy))
+
+            def mouse_button(self, *_a, **_kw):
+                pass
+
+        class _FP:
+            def __init__(self):
+                self._fid = 0
+                self._frame = np.zeros((768, 1366, 3), dtype=np.uint8)
+
+            def push(self):
+                self._fid += 1
+
+            def wait_new_frame(self, last_fid, timeout=0.02):
+                if self._fid > last_fid:
+                    return self._frame, False, self._fid
+                return None, False, last_fid
+
+        class _Loc:
+            def __init__(self, x, y):
+                self.x = x
+                self.y = y
+                self.score = 0.95
+                self.method = "template-roi"
+                self.candidates = 1
+                self.ok = True
+
+        fp = _FP()
+        kw = dict(params)
+        kw["rng"] = random.Random(77)
+        kw["clock"] = clock
+        kw["sleeper"] = sleeper
+        ctrl = RemoteOverrideController(_Client(), fp, template=None, **kw)
+
+        def noisy_locate(frame=None, hint=None, allow_probe=True):
+            # 模拟实机 60fps UVC ±14ms 帧到达时间戳抖动 + 0.8px 模板噪声
+            j = rng.uniform(-0.014, 0.014)
+            ox, oy = plant.observed_cursor_at(max(0.0, t_now[0] + j))
+            return _Loc(ox + rng.gauss(0.0, 0.8), oy + rng.gauss(0.0, 0.8))
+
+        ctrl.locate_cursor = noisy_locate
+        ctrl._active = True
+        ctrl.cursor = init_cur
+        ctrl._reset_dual_loop_state(init_cur)
+
+        dt_m = 0.010
+        next_m = dt_m
+        next_v = 0.030
+        next_t = 0.0
+        gxs: list[float] = []
+        gys: list[float] = []
+        cur_pts: list[tuple[float, float]] = []
+        t_end = 8.0
+        t_cur = 0.0
+        while t_cur <= t_end:
+            t_cur = min(next_m, next_v, next_t)
+            if t_cur > t_end:
+                break
+            t_now[0] = t_cur
+            plant.advance_to(t_cur)
+            if next_t <= t_cur + 1e-9:
+                # 36 Hz 带 2.2px YOLO 框抖动的曲线目标
+                true_x = 683.0 + 130.0 * math.sin(2.0 * math.pi * 0.35 * t_cur)
+                true_y = 384.0 + 95.0 * math.cos(2.0 * math.pi * 0.27 * t_cur)
+                ctrl.submit_target(
+                    true_x + rng.gauss(0.0, 2.2),
+                    true_y + rng.gauss(0.0, 2.2),
+                    confidence=0.82,
+                )
+                if t_cur >= 1.5:
+                    cur_pts.append((plant.screen_cursor[0], plant.screen_cursor[1]))
+                    gxs.append(ctrl._gain_x)
+                    gys.append(ctrl._gain_y)
+                next_t = t_cur + (1.0 / 36.0)
+            if next_v <= t_cur + 1e-9:
+                fp.push()
+                ctrl._vision_step()
+                next_v = t_cur + rng.uniform(0.025, 0.038)
+            if next_m <= t_cur + 1e-9:
+                ctrl._motion_step(dt_m)
+                next_m = t_cur + dt_m
+
+        # 1) UVC ±14ms 抖动下增益严禁抽风（旧版 D-063 抽风至 [0.56, 1.52]、单跳 0.5+）
+        self.assertGreaterEqual(min(gxs), 0.88, f"gain_x 过低: {min(gxs):.3f}")
+        self.assertLessEqual(max(gxs), 1.12, f"gain_x 过高: {max(gxs):.3f}")
+        self.assertGreaterEqual(min(gys), 0.88, f"gain_y 过低: {min(gys):.3f}")
+        self.assertLessEqual(max(gys), 1.12, f"gain_y 过高: {max(gys):.3f}")
+        max_dg = max(
+            max(abs(gxs[i] - gxs[i - 1]) for i in range(1, len(gxs))),
+            max(abs(gys[i] - gys[i - 1]) for i in range(1, len(gys))),
+        )
+        self.assertLessEqual(max_dg, 0.08, f"单帧增益跳变过大: {max_dg:.3f}")
+
+        # 2) 在线噪声估计准确识别实机框抖动并显著压低光标反向折返率
+        self.assertGreaterEqual(ctrl._target_noise_px, 1.2)
+        revs = 0
+        mov = 0
+        for i in range(1, len(cur_pts) - 1):
+            v0x, v0y = cur_pts[i][0] - cur_pts[i - 1][0], cur_pts[i][1] - cur_pts[i - 1][1]
+            v1x, v1y = cur_pts[i + 1][0] - cur_pts[i][0], cur_pts[i + 1][1] - cur_pts[i][1]
+            n0, n1 = math.hypot(v0x, v0y), math.hypot(v1x, v1y)
+            if n0 > 1.0 and n1 > 1.0:
+                mov += 1
+                if (v0x * v1x + v0y * v1y) / (n0 * n1) < 0.0:
+                    revs += 1
+        rev_pct = (100.0 * revs / mov) if mov else 0.0
+        self.assertLessEqual(rev_pct, 5.0, f"噪声目标下光标反向折返率过高: {rev_pct:.1f}%")
+
 
 if __name__ == "__main__":
     unittest.main()
