@@ -9,12 +9,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_BASE = Path(r"C:\Users\admin\Desktop\TLZ\WZ_YOLO_Suite\2_YOLO_Trainer_Lab\yolo11n.pt")
+_ENV_BASE = os.environ.get("TRAIN_BASE_WEIGHTS", "")
+DEFAULT_BASE = (Path(_ENV_BASE) if _ENV_BASE else (ROOT / "weights" / "yolo11n.pt"))
 
 
 def main() -> int:
