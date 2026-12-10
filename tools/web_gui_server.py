@@ -371,7 +371,7 @@ class GlobalWebEngine:
             motion_log_enabled=bool(self.settings_manager.get('motion_session_log_enabled', True)),
         )
         self.mouse_follower = MouseFollower(self.settings_manager)
-        # ---- 双机模式（D-055）：共享内存取图 + 24910 接管通道 ----
+        # ---- 双机模式（D-055）：通用共享内存画面输出取图 + 通用外部接管通道（24910） ----
         # 惰性创建：只有真正进入 ACTIVE 才连 override_server，避免待机时白连。
         self.remote_client = None
         self.remote_controller = None
@@ -626,7 +626,7 @@ class GlobalWebEngine:
             except Exception:
                 pass
 
-    # ---------------- 双机模式（D-055）：共享内存取图 + 24910 接管 ----------------
+    # ---------------- 双机模式（D-055）：通用共享内存画面输出 + 通用外部接管 ----------------
     def _remote_cursor_template(self) -> list[np.ndarray]:
         """读一个或多个光标模板（支持单文件、; / , / 换行分隔多路径，或文件夹自动扫描 png/jpg/bmp）。
 
@@ -718,18 +718,18 @@ class GlobalWebEngine:
             settle_px=float(self.settings_manager.get("remote_settle_px", 5.0)),
             settle_delay_s=float(self.settings_manager.get("remote_settle_delay_s", 0.100)),
             initial_gain=float(self.settings_manager.get("remote_initial_gain", 1.0)),
-            feedforward_lead_s=float(self.settings_manager.get("remote_feedforward_lead_s", 0.025)),
+            feedforward_lead_s=float(self.settings_manager.get("remote_feedforward_lead_s", 0.078)),
             output_hz=float(self.settings_manager.get("remote_output_hz", 100.0)),
             vision_period_s=float(self.settings_manager.get("remote_vision_period_s", 0.025)),
             hardware_latency_s=float(self.settings_manager.get("remote_hardware_latency_s", 0.100)),
-            kp=float(self.settings_manager.get("remote_kp", 7.6)),
-            vel_tau_s=float(self.settings_manager.get("remote_vel_tau_s", 0.036)),
+            kp=float(self.settings_manager.get("remote_kp", 9.0)),
+            vel_tau_s=float(self.settings_manager.get("remote_vel_tau_s", 0.024)),
             max_speed_px_s=float(self.settings_manager.get("remote_max_speed_px_s", 950.0)),
             max_micro_step_cnt=int(self.settings_manager.get("remote_max_micro_step_cnt", 10)),
-            drift_corr_gain=float(self.settings_manager.get("remote_drift_corr_gain", 0.30)),
+            drift_corr_gain=float(self.settings_manager.get("remote_drift_corr_gain", 0.32)),
             hold_enter_px=float(self.settings_manager.get("remote_hold_enter_px", 8.0)),
             hold_exit_px=float(self.settings_manager.get("remote_hold_exit_px", 14.0)),
-            target_smooth_s=float(self.settings_manager.get("remote_target_smooth_s", 0.034)),
+            target_smooth_s=float(self.settings_manager.get("remote_target_smooth_s", 0.022)),
             arc_max_ratio=float(self.settings_manager.get("remote_arc_max_ratio", 0.025)),
             human_pursuit_enabled=bool(self.settings_manager.get("remote_human_pursuit_enabled", True)),
             human_aim_drift_px=float(self.settings_manager.get("remote_human_aim_drift_px", 5.0)),
@@ -1146,7 +1146,7 @@ class GlobalWebEngine:
                 if (sm_res.state == DetectorState.ACTIVE and sm_res.track_result and sm_res.track_result.initialized
                         and (self.runtime['algorithm_version'] not in ('recovery-v3','recovery-v4') or sm_res.track_result.confidence >= 0.45)):
                     if _remote_on:
-                        # 双机模式：目标走 24910 接管通道（视觉闭环 + 相对位移），
+                        # 双机模式：目标走通用外部接管通道（24910，视觉闭环 + 相对位移），
                         # MouseFollower 那边已经在 update_position 里直接返回，不会碰 Win32。
                         self._drive_remote_target(sm_res.track_result, sm_res.just_entered_active)
                     else:
@@ -1279,7 +1279,7 @@ class GlobalWebEngine:
                 if in_active_session:
                     in_active_session = False
                     self.logger.end_session()
-                # 双机模式自动等待/附着 LocalKVM_Frame_v1（支持先开测谎端、后开 maple，或 maple 重启后自愈）
+                # 双机模式自动等待/附着 LocalKVM_Frame_v1 画面输出（支持先开订阅端、后开发布端，或发布端重启后自愈）
                 if bool(self.settings_manager.get("remote_override_enabled", False)):
                     now_r = time.perf_counter()
                     if now_r - last_remote_retry >= 1.0:
@@ -1700,7 +1700,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="switch-row" style="margin-top: 4px;">
                     <div class="switch-label">
                         <label for="chk-remote-override">双机模式（共享内存取图 + 接管通道）</label>
-                        <span class="switch-desc">画面从 Windows 共享内存 <b>LocalKVM_Frame_v1</b> 读（maple 写入的 1366×768 还原帧），鼠标通过回环 TCP NDJSON 接管通道发相对位移与点击。<b>开启后本机不抓游戏窗口、不调用任何 Win32 鼠标合成 API</b>；对端需先启动 override_server。默认关闭</span>
+                        <span class="switch-desc">画面从通用共享内存画面输出（<b>LocalKVM_Frame_v1</b>，供外部本地进程只读订阅）读取 1366×768 还原帧；相对控鼠与按键经通用外部接管通道（回环 TCP NDJSON，默认 127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）发送。<b>开启后本机不抓游戏窗口、不调用任何 Win32 鼠标合成 API</b>；外部接管通道需先就绪。默认关闭</span>
                     </div>
                     <label class="toggle-switch">
                         <input type="checkbox" id="chk-remote-override" onchange="updateRemoteControls(); saveSettings()">

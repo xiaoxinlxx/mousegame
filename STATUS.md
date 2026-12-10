@@ -3,7 +3,27 @@
 最后更新：2026-12-10
 
 ## 已完成
-### 本次：建立带延迟闭环视觉伺服基准评测脚本并复现 D-061 基线（D-062，2026-12-10）
+### 本次：视觉伺服延迟补偿、分轴 RLS 增益自适应与有界在线延迟估计优化（D-063，2026-12-10）
+- **改动文件**：`tools/remote_override.py`（核心控制律与外环估计器），同步默认参数至 `web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py`；扩展 `tests/test_bench_visual_servo.py`（4→7 项，锁定全部验收红线）。
+- **核心改进（tracking-only）**：
+  1. **2-DOF 延迟补偿**：`submit_target` 升级为临界阻尼 α-β 滤波（双实极点零谐振）+ 低通加速度估计 + 前馈方向一致性门控 `_ff_coherence`（阶跃 `rmag>45px` 清零防超调、急折返/急刹快速降权防甩飞）；内环以 `(p_aim, v_aim)` 对消 `(s+kp)` 零极点并补偿 α-β 速度相位滞后与二阶曲率（`lead=78ms, kp=9.0, vel_tau=24ms, target_smooth=22ms`）。
+  2. **分轴 RLS 增益自适应 + 在途重投影**：解除 `0.75` 硬编码下限，恢复 `[0.35, 4.5]` 全范围；X/Y 独立滑动锚点 + 单调运动检查（`abs(dc)/dpath≥0.80`）+ 遗忘因子 RLS（`λ=0.80` + 连续 2 帧大偏差方差唤醒）；增益更新后立即按新增益重投影 `_est_pos` 与 `_est_history` 中 `[t-L, t]` 在途管线计数。
+  3. **有界慢速在线延迟估计 + 鲁棒 Smith 滤波**：在 `[60, 160] ms` 内以 5 ms 网格 + 抛物线细化做分轴去均值归一化互相关（天然对增益失配免疫、需满足速度与变向激励门限防匀速/静止误估、变化率限幅 `≤50 ms/s`），叠加一阶鲁棒 Smith 漂移滤波。
+- **验收基准 A/B（`L=100ms` 纯伺服 `--no-human`，D-061 基线 → D-063 优化，全部达标）**：
+  - `ramp`：`RMSE 26.34 → 3.20 px`（≤8 ✅），`phase_lag +119.7 → +14.0 ms`（≤25 ✅）；
+  - `sinusoid`：`RMSE 50.42 → 11.59 px`（≤22 ✅），`p90 70.04 → 19.93 px`（≤32 ✅），`phase_lag +132.3 → +12.6 ms`（≤50 ✅）；
+  - `circle`：`RMSE 44.31 → 4.00 px`（≤22 ✅），`p90 45.65 → 4.61 px`（≤32 ✅），`phase_lag +129.7 → +1.4 ms`（≤50 ✅），`radial_bias +8.27 → +3.76 px`；
+  - `random`：`RMSE 48.83 → 16.62 px`（≤28 ✅），`p90 71.68 → 18.88 px`（≤45 ✅），`phase_lag +138.0 → +11.8 ms`（≤65 ✅）；
+  - `step`：`overshoot 0.0% → 0.2%`（≤8% ✅），无持续震荡；
+  - `gain_mismatch`：Phase1 `(1.8,0.7)` 收敛时间 `未收敛 → [0.25, 0.20] s`（≤1.0 ✅），Phase2 `(0.85,1.6)` `3.78/2.90 s → [0.40, 0.22] s`（≤1.0 ✅），`Drift95 17.87 → 5.24 px`（≤6.0 ✅）；
+  - `latency_mismatch`（130 vs 100 ms）：`est_lat → 133.0 ms`，`radial_bias +16.20 → +6.16 px`（≤8.0 ✅），`Drift95 4.06 → 2.25 px`（≤3.5 ✅），`Rev% = 0.00%`。
+- **三局实机日志同口径延迟回放 A/B（`--replay-session`, `L=100ms`, `--no-human`）**：
+  - `140351_1`：`RMSE 24.24 → 20.11 px`、`p90 38.11 → 33.41 px`、`≤30px 75.4 → 86.4%`、`lag 139.3 → 88.2 ms`；
+  - `140431_2`：`RMSE 16.02 → 13.30 px`、`p90 25.32 → 22.07 px`、`≤30px 95.1 → 96.3%`、`lag 116.4 → 64.8 ms`；
+  - `140512_3`：`RMSE 22.55 → 19.04 px`、`p90 34.15 → 30.14 px`、`max 92.45 → 75.67 px`、`≤30px 84.2 → 89.8%`、`lag 130.9 → 83.1 ms`。
+- **验证**：双机与视觉伺服核心 4 模块（`test_remote_override` + `test_bench_visual_servo` + `test_shared_frame_source` + `test_temporal_yolo_tracker`）**84/84 全绿**；全量 `discover -s tests` 400 项在系统 Python 下 **399/400 通过**（唯一失败为既有本地模式 `test_mouse_follower_safety` 的 `abcurves` 子用例，因系统 Python 无 `numba` 且目录迁移后 `.venv` 需重建，与双机改动无关）。**待实测**：重启双机实机链路复核跟手丝滑度与急折返表现。
+
+### 上轮：建立带延迟闭环视觉伺服基准评测脚本并复现 D-061 基线（D-062，2026-12-10）
 - **新增模块（tracking-only，未修改控制器代码）**：`tools/bench_visual_servo.py`（确定性 1 ms 延迟植物 `DelayedCursorPlant` + 7 项标准基准 `step/ramp/sinusoid/circle/random/gain_mismatch/latency_mismatch` + 实机 `session_*.jsonl` 对齐时间轴评测与闭环回放）及 `tests/test_bench_visual_servo.py`（4/4 通过）。
 - **D-061 纯伺服基线（`--no-human`，`L=100ms, infer=0ms`，`outputs/visual_servo_baseline_pure.json`）**：
   - `step`：`RMSE=56.32 / p90=139.00 / max=160.00 px`，`rise=225.0ms / settle(5%)=415.0ms / overshoot=0.0% / ss_err=5.25px`；

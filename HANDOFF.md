@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-10（D-062）
+最后更新：2026-12-10（D-063）
 
 > **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
 
@@ -21,7 +21,16 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-10，D-062）：建立带延迟闭环视觉伺服基准评测脚本 `tools/bench_visual_servo.py`（tracking-only）并复现 D-061 量化基线与根因诊断，尚未修改控制器代码。**
+- **本轮（2026-12-10，D-063）：完成双机视觉伺服 2-DOF 延迟补偿、分轴 RLS 增益自适应与 `[60, 160] ms` 有界在线延迟估计优化，用户指定的全部基准红线一次性达标。**
+  - **改动范围**：`tools/remote_override.py` + 同步默认参数至 `web_settings.json` / `tools/input_controller.py` / `tools/web_gui_server.py`（`remote_feedforward_lead_s=0.078`, `remote_kp=9.0`, `remote_vel_tau_s=0.024`, `remote_target_smooth_s=0.022`, `remote_drift_corr_gain=0.32`）；`tests/test_bench_visual_servo.py` 新增 3 项验收红线测试（共 7 项）。
+  - **基准 A/B（`L=100ms` 纯伺服，`outputs/visual_servo_baseline_pure.json` → `outputs/visual_servo_opt_pure.json`）**：
+    - `ramp` `26.34 → 3.20 px / +119.7 → +14.0 ms`；`sinusoid` `50.42 → 11.59 px / +132.3 → +12.6 ms`；`circle` `44.31 → 4.00 px / +129.7 → +1.4 ms`；`random` `48.83 → 16.62 px / +138.0 → +11.8 ms`；`step` `overshoot=0.2%`；
+    - `gain_mismatch` 两阶段收敛时间 `[0.25, 0.20]s` & `[0.40, 0.22]s`、`Drift95=5.24 px`；
+    - `latency_mismatch`（130 vs 100 ms）`est_lat=133.0 ms`、`radial_bias=+6.16 px`、`Drift95=2.25 px`、`Rev%=0.00%`。
+    - 3 局实机目标轨迹 100 ms 延迟回放 `RMSE` 均下降 `15.6%~17.0%`，`phase_lag` 均缩短 `48~52 ms`。
+  - **测试**：双机与伺服核心 4 模块 **84/84 全绿**；全量 `discover -s tests` 在系统 Python 下 **399/400**（唯一失败为既有本地模式 `test_mouse_follower_safety` 的 `abcurves` 子用例，因系统 Python 无 `numba` 且搬迁后 `.venv` 待重建）。
+  - **接手第一步**：重启 `启动网页端.cmd` 在真实双机硬件上跑 1~2 局验证实机跟手与急折返手感，采集新 `session_*.jsonl` 用 `python tools/bench_visual_servo.py --scenarios none --session <log>` 复核实机相位滞后与 `est_latency_ms` / `gain_x/y`。
+- **上轮（2026-12-10，D-062）：建立带延迟闭环视觉伺服基准评测脚本 `tools/bench_visual_servo.py`（tracking-only）并复现 D-061 量化基线与根因诊断，尚未修改控制器代码。**
   - **脚本与单测**：`tools/bench_visual_servo.py` + `tests/test_bench_visual_servo.py`（**4/4 全绿**）；基线报告见 `outputs/visual_servo_baseline_pure.json` 与 `outputs/visual_servo_baseline_d061.json`。
   - **关键量化发现**：
     1. **延迟补偿缺口**：Smith 预估器目前只做反馈稳定，未补偿前向通道的 ~100 ms 纯滞后，叠加 `ff_vel_gain=0.60` 与仅 `25 ms`（上限 `18 px`）前馈，导致 `ramp` 相位滞后 `+119.7 ms`（`RMSE=26.34 px` 而去滞后残差仅 `0.87 px`）、`sinusoid` `+132.3 ms`（`RMSE=50.42 px`，`amp_ratio=1.099`）、实机日志 `140431/140512` 对齐屏幕时间轴后滞后 `170.5 / 180.1 ms`（去滞后残差仅 `5.47 / 7.05 px`）。

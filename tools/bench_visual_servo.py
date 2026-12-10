@@ -734,6 +734,7 @@ def run_scenario(
         "reversal_rate_pct": round(rev_rate, 2),
         "max_step_cnt": max(sent_counts) if sent_counts else 0,
         "final_gain": [round(ctrl._gain_x, 3), round(ctrl._gain_y, 3)],
+        "final_est_latency_ms": round(ctrl._est_latency_s * 1000.0, 1),
     }
 
     # 场景专项指标

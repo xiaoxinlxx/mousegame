@@ -202,7 +202,7 @@ class SettingsManager:
         # 的落点精度依赖系统「指针精确度」设置，且多屏/DPI 下需要先实机标定。
         "mouse_relative_mode": False,
         # ---- 双机模式（D-055）----
-        # 画面从 Windows 共享内存 LocalKVM_Frame_v1 取（maple 端写入的 1366×768 还原帧），
+        # 画面从通用共享内存画面输出 LocalKVM_Frame_v1 取（外部本地进程写入的 1366×768 还原帧，供只读订阅），
         # 鼠标不再走本地 Win32，而是通过回环 TCP NDJSON 接管通道（override_server）发
         # start/heartbeat/move_rel/mouse_button/end。默认关闭，本地模式行为完全不变。
         "remote_override_enabled": False,
@@ -223,19 +223,19 @@ class SettingsManager:
         "remote_settle_px": 5.0,
         "remote_settle_delay_s": 0.100,
         "remote_initial_gain": 1.0,
-        "remote_feedforward_lead_s": 0.025,
+        "remote_feedforward_lead_s": 0.078,
         # ---- 双环 100Hz 连续微步 + Smith 预估器参数 ----
         "remote_output_hz": 100.0,
         "remote_vision_period_s": 0.025,
         "remote_hardware_latency_s": 0.100,
-        "remote_kp": 7.6,
-        "remote_vel_tau_s": 0.036,
+        "remote_kp": 9.0,
+        "remote_vel_tau_s": 0.024,
         "remote_max_speed_px_s": 950.0,
         "remote_max_micro_step_cnt": 10,
-        "remote_drift_corr_gain": 0.30,
+        "remote_drift_corr_gain": 0.32,
         "remote_hold_enter_px": 8.0,
         "remote_hold_exit_px": 14.0,
-        "remote_target_smooth_s": 0.034,
+        "remote_target_smooth_s": 0.022,
         "remote_arc_max_ratio": 0.025,
         "remote_human_pursuit_enabled": True,
         "remote_human_aim_drift_px": 5.0,

@@ -53,22 +53,26 @@ DEFAULT_FRAME_TIMEOUT_S = 0.06
 DEFAULT_GAIN_MIN = 0.35
 DEFAULT_GAIN_MAX = 4.5
 DEFAULT_GAIN_EMA = 0.25
-DEFAULT_FEEDFORWARD_MAX_PX = 18.0
+DEFAULT_FEEDFORWARD_MAX_PX = 55.0
 DEFAULT_MAX_TARGET_SPEED_PX_S = 600.0
 
-# ---- 双环连续微步默认值（临界阻尼丝滑抗抖 + 100ms Smith 延迟精确对齐）----
+# ---- 双环连续微步默认值（2-DOF 延迟补偿 + 过阻尼抗振 + 鲁棒 Smith 延迟适配）----
 DEFAULT_OUTPUT_HZ = 100.0
 DEFAULT_VISION_PERIOD_S = 0.025
 DEFAULT_HARDWARE_LATENCY_S = 0.100
-DEFAULT_KP = 7.6
-DEFAULT_VEL_TAU_S = 0.036
+DEFAULT_FEEDFORWARD_LEAD_S = 0.078
+DEFAULT_KP = 9.0
+DEFAULT_VEL_TAU_S = 0.024
 DEFAULT_MAX_SPEED_PX_S = 950.0
 DEFAULT_MAX_MICRO_STEP_CNT = 10
-DEFAULT_DRIFT_CORR_GAIN = 0.30
+DEFAULT_DRIFT_CORR_GAIN = 0.32
 DEFAULT_HOLD_ENTER_PX = 8.0
 DEFAULT_HOLD_EXIT_PX = 14.0
-DEFAULT_TARGET_SMOOTH_S = 0.034
+DEFAULT_TARGET_SMOOTH_S = 0.022
 DEFAULT_ARC_MAX_RATIO = 0.025
+DEFAULT_LATENCY_MIN_S = 0.060
+DEFAULT_LATENCY_MAX_S = 0.160
+DEFAULT_LATENCY_MAX_RATE_S = 0.050
 
 # ---- 真人连续跟靶拟人默认值（过阻尼零画圈 + 折返滞后冷却防连环锁死）----
 DEFAULT_HUMAN_PURSUIT_ENABLED = True
@@ -147,7 +151,9 @@ class RemoteOverrideController:
         settle_delay_s: float = 0.0,
         initial_gain: float = 1.0,
         adaptive_gain: bool = True,
-        feedforward_lead_s: float = 0.040,
+        adaptive_latency: bool = True,
+        latency_bounds_s: tuple[float, float] = (DEFAULT_LATENCY_MIN_S, DEFAULT_LATENCY_MAX_S),
+        feedforward_lead_s: float = DEFAULT_FEEDFORWARD_LEAD_S,
         hotspot: tuple[float, float] | None = None,
         # ---- 双环连续微步与 Smith 预估器参数 ----
         output_hz: float = DEFAULT_OUTPUT_HZ,
@@ -197,16 +203,21 @@ class RemoteOverrideController:
         self._gain_x = g0
         self._gain_y = g0
         self.adaptive_gain = bool(adaptive_gain)
+        self.adaptive_latency = bool(adaptive_latency)
+        lat_lo = max(0.020, float(latency_bounds_s[0]))
+        lat_hi = max(lat_lo + 0.010, float(latency_bounds_s[1]))
+        self.latency_bounds_s = (lat_lo, lat_hi)
         self.feedforward_lead_s = max(0.0, float(feedforward_lead_s))
 
         # 双环参数
         self.output_hz = max(20.0, min(250.0, float(output_hz)))
         self.vision_period_s = max(0.010, float(vision_period_s))
-        # 未显式传 hardware_latency_s 时沿用 settle_delay_s（离线单测 0~5ms，实机 80ms）
+        # 未显式传 hardware_latency_s 时沿用 settle_delay_s（离线单测 0~5ms，实机 100ms）
         self.hardware_latency_s = max(
             0.0,
             float(settle_delay_s if hardware_latency_s is None else hardware_latency_s),
         )
+        self._est_latency_s = self.hardware_latency_s
         self.kp = max(1.0, min(20.0, float(kp)))
         self.vel_tau_s = max(0.008, min(0.15, float(vel_tau_s)))
         self.max_speed_px_s = max(150.0, float(max_speed_px_s))
@@ -244,6 +255,7 @@ class RemoteOverrideController:
             "last_drift_px": None,
             "gain_x": round(g0, 3),
             "gain_y": round(g0, 3),
+            "est_latency_ms": round(self._est_latency_s * 1000.0, 1),
             "output_hz": round(self.output_hz, 1),
         }
 
@@ -261,6 +273,7 @@ class RemoteOverrideController:
         self._high_conf_anchor: tuple[float, float] | None = None
         self._target_bounds: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1)
         self._target_vel: tuple[float, float] = (0.0, 0.0)
+        self._target_acc: tuple[float, float] = (0.0, 0.0)
         self._target_ts: float = 0.0
         self._target_seq = 0
         self._want_click = False
@@ -271,10 +284,20 @@ class RemoteOverrideController:
         self._est_vel: list[float] = [0.0, 0.0]
         self._rem_cnt: list[float] = [0.0, 0.0]
         self._cum_cnt: list[int] = [0, 0]
-        # 条目：(t, est_x, est_y, cum_x, cum_y)
-        self._est_history: deque[tuple[float, float, float, int, int]] = deque(maxlen=128)
-        # 增益窗口锚点：(t_obs, obs_x, obs_y, delayed_cum_x, delayed_cum_y)
-        self._gain_ref: tuple[float, float, float, float, float] | None = None
+        self._abs_cum_cnt: list[int] = [0, 0]
+        # 条目：(t, est_x, est_y, cum_x, cum_y, abs_cum_x, abs_cum_y)
+        self._est_history: deque[tuple[float, float, float, int, int, int, int]] = deque(maxlen=256)
+        # 独立分轴 RLS 增益估计状态 + 滑动观测环 + 在线延迟估计状态
+        self._gain_rls_p: list[float] = [0.02, 0.02]
+        self._gain_mismatch_streak: list[int] = [0, 0]
+        self._gain_last_upd: list[float] = [-1e9, -1e9]
+        # 条目：(t_obs, obs_x, obs_y, del_cx, del_cy, del_acx, del_acy)
+        self._obs_ring: deque[tuple[float, float, float, float, float, float, float]] = deque(maxlen=40)
+        self._lat_obs_ring: deque[tuple[float, float, float]] = deque(maxlen=28)
+        self._last_lat_upd_ts: float = -1e9
+        self._drift_ema: list[float] = [0.0, 0.0]
+        # 前馈方向一致性门控 [0, 1]（平滑运动=1.0 零滞后，急折返/阶跃迅速降权防过冲）
+        self._ff_coherence: float = 1.0
         self._in_hold: bool = False
 
         # 低频慢变拟人弧度状态
@@ -842,10 +865,21 @@ class RemoteOverrideController:
             self._est_vel = [0.0, 0.0]
             self._rem_cnt = [0.0, 0.0]
             self._cum_cnt = [0, 0]
+            self._abs_cum_cnt = [0, 0]
             self._est_history.clear()
             if self._est_pos is not None:
-                self._est_history.append((now, self._est_pos[0], self._est_pos[1], 0, 0))
-            self._gain_ref = None
+                self._est_history.append((now, self._est_pos[0], self._est_pos[1], 0, 0, 0, 0))
+            self._est_latency_s = self.hardware_latency_s
+            self.stats["est_latency_ms"] = round(self._est_latency_s * 1000.0, 1)
+            self._gain_rls_p = [0.02, 0.02]
+            self._gain_mismatch_streak = [0, 0]
+            self._gain_last_upd = [-1e9, -1e9]
+            self._obs_ring.clear()
+            self._lat_obs_ring.clear()
+            self._last_lat_upd_ts = now
+            self._drift_ema = [0.0, 0.0]
+            self._target_acc = (0.0, 0.0)
+            self._ff_coherence = 1.0
             self._in_hold = False
             self._consec_locate_fail = 0
             self._arc_cur = 0.0
@@ -893,6 +927,7 @@ class RemoteOverrideController:
             self._target = None
             self._smooth_target = None
             self._target_vel = (0.0, 0.0)
+            self._target_acc = (0.0, 0.0)
             self._est_vel = [0.0, 0.0]
             self._rem_cnt = [0.0, 0.0]
             self._want_click = False
@@ -965,27 +1000,56 @@ class RemoteOverrideController:
             if self._smooth_target is None or (now - self._target_ts) > 0.35:
                 self._smooth_target = (nx, ny)
                 self._target_vel = (0.0, 0.0)
+                self._target_acc = (0.0, 0.0)
+                self._ff_coherence = 0.0
             else:
                 dt = max(0.005, min(0.25, now - self._target_ts))
                 sx, sy = self._smooth_target
                 vx, vy = self._target_vel
+                ax_t, ay_t = self._target_acc
+                prev_raw = self._target if self._target is not None else (sx, sy)
+                inst_vx = (nx - prev_raw[0]) / dt
+                inst_vy = (ny - prev_raw[1]) / dt
+                inst_spd = math.hypot(inst_vx, inst_vy)
+                prev_spd = math.hypot(vx, vy)
                 # 预测当前平滑目标
                 px = sx + vx * dt
                 py = sy + vy * dt
                 rx = nx - px
                 ry = ny - py
                 rmag = math.hypot(rx, ry)
-                if rmag > 120.0:
-                    # 目标大跳（重锁/切目标）：直接重置
+                if rmag > 45.0:
+                    # 阶跃大跳/重锁：清零目标速度、加速度与前馈一致性，杜绝阶跃前馈超调
                     self._smooth_target = (nx, ny)
                     self._target_vel = (0.0, 0.0)
-                elif rmag >= 1.2 or math.hypot(vx, vy) > 25.0:
+                    self._target_acc = (0.0, 0.0)
+                    self._ff_coherence = 0.0
+                elif rmag >= 1.2 or prev_spd > 25.0:
+                    # 前馈方向一致性门控：平滑运动迅速恢复至 1.0，急折返/急刹立刻降权防甩飞
+                    coh_target = 1.0
+                    if prev_spd > 45.0 and inst_spd > 45.0:
+                        cos_align = (inst_vx * vx + inst_vy * vy) / (inst_spd * prev_spd)
+                        if cos_align < 0.35:
+                            coh_target = max(0.0, (cos_align + 0.35) / 0.70)
+                    elif prev_spd > 65.0 and inst_spd < 0.30 * prev_spd:
+                        coh_target = 0.25
+                    if low_conf:
+                        coh_target *= 0.45
+                    coh_tau = 0.018 if coh_target < self._ff_coherence else 0.085
+                    coh_a = 1.0 - math.exp(-dt / coh_tau)
+                    self._ff_coherence += coh_a * (coh_target - self._ff_coherence)
+
+                    # 临界阻尼 α-β 滤波（双实极点 θ = exp(-dt/τ)，零谐振峰、无过冲放大）
                     tau = self.target_smooth_s
-                    alpha = 1.0 if tau <= 1e-4 else (1.0 - math.exp(-dt / tau))
-                    alpha = max(0.22, min(1.0, alpha))
+                    if tau <= 1e-4:
+                        alpha, beta = 1.0, 1.0
+                    else:
+                        theta = math.exp(-dt / tau)
+                        alpha = max(0.25, min(1.0, 1.0 - theta * theta))
+                        beta = (1.0 - theta) * (1.0 - theta)
                     if low_conf:
                         alpha *= 0.55
-                    beta = (alpha * alpha) / max(0.2, 2.0 - alpha)
+                        beta *= 0.45
                     new_sx = px + alpha * rx
                     new_sy = py + alpha * ry
                     new_vx = vx + (beta / dt) * rx
@@ -998,12 +1062,32 @@ class RemoteOverrideController:
                         sc = DEFAULT_MAX_TARGET_SPEED_PX_S / spd
                         new_vx *= sc
                         new_vy *= sc
+
+                    # 低通平滑加速度（抑制曲线切向过冲/正弦幅值放大，且强限幅抗噪声）
+                    raw_ax = (new_vx - vx) / dt
+                    raw_ay = (new_vy - vy) / dt
+                    acc_a = 1.0 - math.exp(-dt / 0.048)
+                    new_ax = ax_t + acc_a * (raw_ax - ax_t)
+                    new_ay = ay_t + acc_a * (raw_ay - ay_t)
+                    if low_conf or coh_target < 0.5:
+                        new_ax *= 0.4
+                        new_ay *= 0.4
+                    amag = math.hypot(new_ax, new_ay)
+                    max_acc = 2200.0
+                    if amag > max_acc:
+                        sc_a = max_acc / amag
+                        new_ax *= sc_a
+                        new_ay *= sc_a
+
                     self._smooth_target = (new_sx, new_sy)
                     self._target_vel = (new_vx, new_vy)
+                    self._target_acc = (new_ax, new_ay)
                 else:
-                    # 目标静止小噪声：速度平滑归零
-                    decay = math.exp(-dt / 0.05)
+                    # 目标静止小噪声：速度与加速度平滑归零
+                    decay = math.exp(-dt / 0.04)
                     self._target_vel = (vx * decay, vy * decay)
+                    self._target_acc = (ax_t * decay, ay_t * decay)
+                    self._ff_coherence *= math.exp(-dt / 0.06)
 
             self._target = (nx, ny)
             self._target_ts = now
@@ -1013,22 +1097,23 @@ class RemoteOverrideController:
                 self._clicked_seq = -1
         self._wake.set()
 
-    # ------------------------------------------------------------------ Smith 预估器历史插值
-    def _lookup_delayed_est_locked(self, target_t: float) -> tuple[float, float, float, float] | None:
-        """从历史缓冲线性插值出 `target_t`（即 t_obs - hardware_latency_s）时刻的预测位置与累计计数。"""
+    # ------------------------------------------------------------------ Smith 预估器历史插值 + 在线延迟/增益估计
+    def _lookup_delayed_est_locked(
+        self, target_t: float
+    ) -> tuple[float, float, float, float, float, float] | None:
+        """从历史缓冲线性插值出 `target_t` 时刻的预测位置、累计计数与累计绝对步数。"""
         hist = self._est_history
         if not hist:
             return None
         if target_t <= hist[0][0]:
-            _, ex, ey, cx, cy = hist[0]
-            return ex, ey, float(cx), float(cy)
+            _, ex, ey, cx, cy, acx, acy = hist[0]
+            return ex, ey, float(cx), float(cy), float(acx), float(acy)
         if target_t >= hist[-1][0]:
-            _, ex, ey, cx, cy = hist[-1]
-            return ex, ey, float(cx), float(cy)
-        # 从尾向前扫（大多数查询在近 100ms 内，只需 5~10 步）
+            _, ex, ey, cx, cy, acx, acy = hist[-1]
+            return ex, ey, float(cx), float(cy), float(acx), float(acy)
         for i in range(len(hist) - 1, 0, -1):
-            t1, x1, y1, c1x, c1y = hist[i]
-            t0, x0, y0, c0x, c0y = hist[i - 1]
+            t1, x1, y1, c1x, c1y, a1x, a1y = hist[i]
+            t0, x0, y0, c0x, c0y, a0x, a0y = hist[i - 1]
             if t0 <= target_t <= t1:
                 span = max(1e-6, t1 - t0)
                 u = (target_t - t0) / span
@@ -1037,9 +1122,244 @@ class RemoteOverrideController:
                     y0 + u * (y1 - y0),
                     c0x + u * (c1x - c0x),
                     c0y + u * (c1y - c0y),
+                    a0x + u * (a1x - a0x),
+                    a0y + u * (a1y - a0y),
                 )
-        _, ex, ey, cx, cy = hist[-1]
-        return ex, ey, float(cx), float(cy)
+        _, ex, ey, cx, cy, acx, acy = hist[-1]
+        return ex, ey, float(cx), float(cy), float(acx), float(acy)
+
+    def _reproject_inflight_gain_locked(
+        self,
+        t_delayed: float,
+        del_cx: float,
+        del_cy: float,
+        dgx: float,
+        dgy: float,
+        fw: int,
+        fh: int,
+    ) -> None:
+        """增益更新后，按新增益重投影 [t_obs - L, t_obs] 在途管线计数，消除 Smith 漂移尖峰。"""
+        if abs(dgx) < 1e-9 and abs(dgy) < 1e-9:
+            return
+        if self._est_pos is not None:
+            inflight_x = float(self._cum_cnt[0]) - del_cx
+            inflight_y = float(self._cum_cnt[1]) - del_cy
+            self._est_pos[0] = max(0.0, min(fw - 1.0, self._est_pos[0] + inflight_x * dgx))
+            self._est_pos[1] = max(0.0, min(fh - 1.0, self._est_pos[1] + inflight_y * dgy))
+        if self._est_history:
+            reproj: deque[tuple[float, float, float, int, int, int, int]] = deque(
+                maxlen=self._est_history.maxlen
+            )
+            for ht, hx, hy, hcx, hcy, hacx, hacy in self._est_history:
+                if ht >= t_delayed:
+                    hx = max(0.0, min(fw - 1.0, hx + (float(hcx) - del_cx) * dgx))
+                    hy = max(0.0, min(fh - 1.0, hy + (float(hcy) - del_cy) * dgy))
+                reproj.append((ht, hx, hy, hcx, hcy, hacx, hacy))
+            self._est_history = reproj
+
+    def _update_gain_rls_locked(
+        self,
+        t_obs: float,
+        obs_x: float,
+        obs_y: float,
+        del_cx: float,
+        del_cy: float,
+        del_acx: float,
+        del_acy: float,
+        fw: int,
+        fh: int,
+    ) -> None:
+        """独立分轴遗忘因子 RLS 增益估计（支持 [0.35, 4.5] + 单调运动门控 + 阶跃方差唤醒 + 在途重投影）。"""
+        ring = self._obs_ring
+        old_gx, old_gy = self._gain_x, self._gain_y
+        cur_obs = (obs_x, obs_y)
+        cur_del = (del_cx, del_cy)
+        cur_abs = (del_acx, del_acy)
+        gains = [old_gx, old_gy]
+
+        for ax in (0, 1):
+            if (t_obs - self._gain_last_upd[ax]) < 0.045:
+                continue
+            # 从近到远寻找最短满足单调且 >= 8 count 的观测锚点
+            anchor = None
+            for i in range(len(ring) - 1, -1, -1):
+                entry = ring[i]
+                dt_pair = t_obs - entry[0]
+                if dt_pair < 0.048:
+                    continue
+                if dt_pair > 0.45:
+                    break
+                dc = cur_del[ax] - entry[3 + ax]
+                dpath = cur_abs[ax] - entry[5 + ax]
+                if abs(dc) >= 8.0 and dpath > 1e-6 and (abs(dc) / dpath) >= 0.80:
+                    anchor = (entry[1 + ax], dc)
+                    break
+            if anchor is None:
+                continue
+
+            obs_ref, dc = anchor
+            do = cur_obs[ax] - obs_ref
+            if do * dc <= 0.0:
+                continue
+            g_meas = do / dc
+            if not (DEFAULT_GAIN_MIN <= g_meas <= DEFAULT_GAIN_MAX):
+                continue
+
+            g_cur = gains[ax]
+            rel_err = abs(g_meas - g_cur) / max(DEFAULT_GAIN_MIN, g_cur)
+            if rel_err > 0.20:
+                self._gain_mismatch_streak[ax] += 1
+            else:
+                self._gain_mismatch_streak[ax] = 0
+            confirmed_jump = self._gain_mismatch_streak[ax] >= 2
+            if confirmed_jump:
+                self._gain_rls_p[ax] = max(self._gain_rls_p[ax], 0.025)
+
+            lam = 0.80
+            p_pred = min(0.05, self._gain_rls_p[ax] / lam)
+            err_px = do - g_cur * dc
+            # Huber 稳健测量方差：单帧偶发跳点强抑制，连续 2 帧确认的真实增益阶跃迅速放行
+            if confirmed_jump:
+                r_eff = 3.5
+                step_lo, step_hi = 0.55, 1.45
+            else:
+                scale = max(8.0, abs(dc) * g_cur * 0.55)
+                excess = max(0.0, abs(err_px) / scale - 1.0)
+                r_eff = 3.5 * (1.0 + excess * excess)
+                step_lo, step_hi = 0.65, 1.35
+            denom = r_eff + dc * dc * p_pred
+            k_rls = (p_pred * dc) / max(1e-9, denom)
+            g_cand = g_cur + k_rls * err_px
+            g_cand = max(g_cur * step_lo, min(g_cur * step_hi, g_cand))
+            g_new = max(DEFAULT_GAIN_MIN, min(DEFAULT_GAIN_MAX, g_cand))
+            self._gain_rls_p[ax] = max(1e-5, (1.0 - k_rls * dc) * p_pred)
+            self._gain_last_upd[ax] = t_obs
+            gains[ax] = g_new
+
+        dgx = gains[0] - old_gx
+        dgy = gains[1] - old_gy
+        if abs(dgx) >= 1e-6 or abs(dgy) >= 1e-6:
+            self._gain_x = gains[0]
+            self._gain_y = gains[1]
+            self.stats["gain_x"] = round(self._gain_x, 3)
+            self.stats["gain_y"] = round(self._gain_y, 3)
+            self._reproject_inflight_gain_locked(
+                t_obs - self._est_latency_s, del_cx, del_cy, dgx, dgy, fw, fh
+            )
+            if abs(dgx) > 0.12 * old_gx:
+                self._drift_ema[0] *= 0.35
+            if abs(dgy) > 0.12 * old_gy:
+                self._drift_ema[1] *= 0.35
+
+    def _update_online_latency_locked(self, t_obs: float) -> None:
+        """有界慢速在线延迟估计（[60, 160] ms + 变化率限幅）：分轴去均值归一化互相关，天然对增益失配免疫。"""
+        if not self.adaptive_latency or self.hardware_latency_s < 0.030:
+            return
+        dt_upd = t_obs - self._last_lat_upd_ts
+        if dt_upd < 0.14:
+            return
+        obs = self._lat_obs_ring
+        hist = self._est_history
+        if len(obs) < 12 or len(hist) < 25:
+            return
+        lat_lo, lat_hi = self.latency_bounds_s
+        # 确保命令历史覆盖最早观测往前 lat_hi
+        if hist[0][0] > (obs[0][0] - lat_hi - 0.01):
+            return
+
+        # 构造 2 帧步长（~50ms）观测位移序列，检查激励充分性（匀速直线/静止无变向激励时跳过，杜绝误估）
+        step_k = 2
+        pairs: list[tuple[float, float, float, float]] = []  # (t_prev, t_cur, dox, doy)
+        for i in range(step_k, len(obs)):
+            t0, x0, y0 = obs[i - step_k]
+            t1, x1, y1 = obs[i]
+            if 0.03 <= (t1 - t0) <= 0.12:
+                pairs.append((t0, t1, x1 - x0, y1 - y0))
+        if len(pairs) < 8:
+            return
+
+        m = float(len(pairs))
+        ax_list = [p[2] for p in pairs]
+        ay_list = [p[3] for p in pairs]
+        mx = sum(ax_list) / m
+        my = sum(ay_list) / m
+        ax_zm = [v - mx for v in ax_list]
+        ay_zm = [v - my for v in ay_list]
+        var_x = sum(v * v for v in ax_zm) / m
+        var_y = sum(v * v for v in ay_zm) / m
+        energy = (sum(v * v for v in ax_list) + sum(v * v for v in ay_list)) / m
+        # 必须既有足够运动幅值又有明显速度/方向变化（防止匀速斜坡或静止噪声误估延迟）
+        if energy < 25.0 or (var_x + var_y) < 14.0:
+            return
+
+        # 5 ms 网格扫描 [lat_lo, lat_hi] + 抛物线子采样细化
+        n_grid = int(round((lat_hi - lat_lo) / 0.005)) + 1
+        cands = [lat_lo + i * 0.005 for i in range(n_grid)]
+        scores: list[float] = []
+        norm_ax = math.sqrt(max(1e-9, sum(v * v for v in ax_zm)))
+        norm_ay = math.sqrt(max(1e-9, sum(v * v for v in ay_zm)))
+
+        for cand_l in cands:
+            bx_list: list[float] = []
+            by_list: list[float] = []
+            valid = True
+            for t0, t1, _, _ in pairs:
+                d0 = self._lookup_delayed_est_locked(t0 - cand_l)
+                d1 = self._lookup_delayed_est_locked(t1 - cand_l)
+                if d0 is None or d1 is None:
+                    valid = False
+                    break
+                bx_list.append(d1[2] - d0[2])
+                by_list.append(d1[3] - d0[3])
+            if not valid:
+                scores.append(-1.0)
+                continue
+
+            num_score = 0.0
+            den_w = 0.0
+            if var_x >= 6.0:
+                mbx = sum(bx_list) / m
+                bx_zm = [v - mbx for v in bx_list]
+                nbx = math.sqrt(sum(v * v for v in bx_zm))
+                if nbx > 1e-4:
+                    cx = sum(a * b for a, b in zip(ax_zm, bx_zm)) / (norm_ax * nbx)
+                    num_score += var_x * cx
+                    den_w += var_x
+            if var_y >= 6.0:
+                mby = sum(by_list) / m
+                by_zm = [v - mby for v in by_list]
+                nby = math.sqrt(sum(v * v for v in by_zm))
+                if nby > 1e-4:
+                    cy = sum(a * b for a, b in zip(ay_zm, by_zm)) / (norm_ay * nby)
+                    num_score += var_y * cy
+                    den_w += var_y
+            scores.append((num_score / den_w) if den_w > 1e-6 else -1.0)
+
+        best_i = max(range(len(scores)), key=lambda idx: scores[idx])
+        best_s = scores[best_i]
+        if best_s < 0.88:
+            return
+        # 检查峰值尖锐度：若曲线几乎平坦说明信息不足，不更新
+        edge_min = min(scores[0], scores[-1])
+        if (best_s - edge_min) < 0.02:
+            return
+
+        l_meas = cands[best_i]
+        if 0 < best_i < len(scores) - 1:
+            s0, s1, s2 = scores[best_i - 1], scores[best_i], scores[best_i + 1]
+            denom = s0 - 2.0 * s1 + s2
+            if denom < -1e-9:
+                delta = max(-0.5, min(0.5, 0.5 * (s0 - s2) / denom))
+                l_meas += delta * 0.005
+        l_meas = max(lat_lo, min(lat_hi, l_meas))
+
+        # 慢速一阶融合 + 严格变化率限幅（<= 50 ms/s）
+        raw_step = (l_meas - self._est_latency_s) * 0.35
+        max_step = DEFAULT_LATENCY_MAX_RATE_S * min(0.5, dt_upd)
+        step = max(-max_step, min(max_step, raw_step))
+        self._est_latency_s = max(lat_lo, min(lat_hi, self._est_latency_s + step))
+        self._last_lat_upd_ts = t_obs
+        self.stats["est_latency_ms"] = round(self._est_latency_s * 1000.0, 1)
 
     def _home_cursor_to_center(self) -> None:
         """光标在游戏窗口外不可见时，先贴左上角 (0,0) 再用中等步长拉入屏幕中心区。"""
@@ -1083,7 +1403,7 @@ class RemoteOverrideController:
 
         # 用延迟补偿后的位置作为 ROI 搜索提示，精准框住当前真实画面中的光标
         with self._lock:
-            delayed = self._lookup_delayed_est_locked(t_obs - self.hardware_latency_s)
+            delayed = self._lookup_delayed_est_locked(t_obs - self._est_latency_s)
             if delayed is not None:
                 hint = (
                     max(0.0, min(fw - 1.0, delayed[0])),
@@ -1121,28 +1441,50 @@ class RemoteOverrideController:
             self._last_obs_ts = t_obs
             if self._est_pos is None:
                 self._est_pos = [obs_x, obs_y]
-                self._est_history.append((t_obs, obs_x, obs_y, self._cum_cnt[0], self._cum_cnt[1]))
-                self._gain_ref = (t_obs, obs_x, obs_y, float(self._cum_cnt[0]), float(self._cum_cnt[1]))
+                self._est_history.append(
+                    (t_obs, obs_x, obs_y, self._cum_cnt[0], self._cum_cnt[1], self._abs_cum_cnt[0], self._abs_cum_cnt[1])
+                )
                 return
 
-            delayed = self._lookup_delayed_est_locked(t_obs - self.hardware_latency_s)
+            margin = 28.0
+            in_bounds = (margin <= obs_x <= fw - margin) and (margin <= obs_y <= fh - margin)
+            if in_bounds:
+                self._lat_obs_ring.append((t_obs, obs_x, obs_y))
+                self._update_online_latency_locked(t_obs)
+
+            delayed = self._lookup_delayed_est_locked(t_obs - self._est_latency_s)
             if delayed is None:
                 return
-            est_dx, est_dy, del_cx, del_cy = delayed
+            est_dx, est_dy, del_cx, del_cy, del_acx, del_acy = delayed
+
+            # 先做分轴 RLS 增益自适应与在途管线重投影，再计算残余 Smith 漂移（消除增益跳变引发的伪漂移）
+            if self.adaptive_gain and in_bounds:
+                self._update_gain_rls_locked(
+                    t_obs, obs_x, obs_y, del_cx, del_cy, del_acx, del_acy, fw, fh
+                )
+                self._obs_ring.append((t_obs, obs_x, obs_y, del_cx, del_cy, del_acx, del_acy))
+                delayed = self._lookup_delayed_est_locked(t_obs - self._est_latency_s)
+                if delayed is not None:
+                    est_dx, est_dy, del_cx, del_cy, del_acx, del_acy = delayed
+
             drift_x = obs_x - est_dx
             drift_y = obs_y - est_dy
             drift_mag = math.hypot(drift_x, drift_y)
             self.stats["last_drift_px"] = round(drift_mag, 2)
 
-            # Smith 预估融合：温和修正虚拟光标漂移，大偏差时快速拉回
+            # 轻量鲁棒 Smith 滤波：常规漂移经一阶低通抑制观测噪声与微弱延迟失配，大偏差快速拉回
             if drift_mag > 120.0:
                 gain_c = 0.75
                 cx_corr, cy_corr = drift_x * gain_c, drift_y * gain_c
                 self._est_vel[0] *= 0.4
                 self._est_vel[1] *= 0.4
+                self._drift_ema = [0.0, 0.0]
             else:
-                cx_corr = max(-30.0, min(30.0, drift_x * self.drift_corr_gain))
-                cy_corr = max(-30.0, min(30.0, drift_y * self.drift_corr_gain))
+                alpha_d = 0.70 if drift_mag <= 40.0 else 0.90
+                self._drift_ema[0] += alpha_d * (drift_x - self._drift_ema[0])
+                self._drift_ema[1] += alpha_d * (drift_y - self._drift_ema[1])
+                cx_corr = max(-30.0, min(30.0, self._drift_ema[0] * self.drift_corr_gain))
+                cy_corr = max(-30.0, min(30.0, self._drift_ema[1] * self.drift_corr_gain))
 
             self._est_pos[0] = max(0.0, min(fw - 1.0, self._est_pos[0] + cx_corr))
             self._est_pos[1] = max(0.0, min(fh - 1.0, self._est_pos[1] + cy_corr))
@@ -1150,39 +1492,13 @@ class RemoteOverrideController:
             # 同步平移历史轨迹基准，避免同一漂移在下一视觉帧被重复纠偏造成振荡！
             if len(self._est_history) > 0:
                 shifted = deque(
-                    ((ht, hx + cx_corr, hy + cy_corr, hcx, hcy) for (ht, hx, hy, hcx, hcy) in self._est_history),
+                    (
+                        (ht, hx + cx_corr, hy + cy_corr, hcx, hcy, hacx, hacy)
+                        for (ht, hx, hy, hcx, hcy, hacx, hacy) in self._est_history
+                    ),
                     maxlen=self._est_history.maxlen,
                 )
                 self._est_history = shifted
-
-            # 窗口化线性增益自适应（避开窗口边沿，增大干净步长门槛与阻尼防止增益乱飘引发过冲）
-            margin = 28.0
-            in_bounds = (margin <= obs_x <= fw - margin) and (margin <= obs_y <= fh - margin)
-            if self.adaptive_gain and in_bounds:
-                if self._gain_ref is None:
-                    self._gain_ref = (t_obs, obs_x, obs_y, del_cx, del_cy)
-                else:
-                    rt, rx, ry, rcx, rcy = self._gain_ref
-                    dt_g = t_obs - rt
-                    dcx = del_cx - rcx
-                    dcy = del_cy - rcy
-                    dox = obs_x - rx
-                    doy = obs_y - ry
-                    if dt_g >= 0.16 and (abs(dcx) >= 24.0 or abs(dcy) >= 24.0):
-                        ema = 0.12
-                        if abs(dcx) >= 24.0 and dox * dcx > 0.0:
-                            gx = dox / dcx
-                            if 0.75 <= gx <= DEFAULT_GAIN_MAX:
-                                self._gain_x = (1.0 - ema) * self._gain_x + ema * gx
-                                self.stats["gain_x"] = round(self._gain_x, 3)
-                        if abs(dcy) >= 24.0 and doy * dcy > 0.0:
-                            gy = doy / dcy
-                            if 0.75 <= gy <= DEFAULT_GAIN_MAX:
-                                self._gain_y = (1.0 - ema) * self._gain_y + ema * gy
-                                self.stats["gain_y"] = round(self._gain_y, 3)
-                        self._gain_ref = (t_obs, obs_x, obs_y, del_cx, del_cy)
-                    elif dt_g > 0.85:
-                        self._gain_ref = (t_obs, obs_x, obs_y, del_cx, del_cy)
 
     def _vision_worker(self) -> None:
         while not self._stop.is_set():
@@ -1207,6 +1523,7 @@ class RemoteOverrideController:
             tx, ty = self._smooth_target if self._smooth_target is not None else self._target
             raw_tx, raw_ty = self._target
             vx_t, vy_t = self._target_vel
+            ax_t, ay_t = self._target_acc
             tts = self._target_ts
             seq = self._target_seq
             want_click = self._want_click
@@ -1216,12 +1533,16 @@ class RemoteOverrideController:
             gx, gy = self._gain_x, self._gain_y
             fw, fh = self._frame_size
             t_bounds = self._target_bounds
+            ff_coh = self._ff_coherence
+            lat_delta = self._est_latency_s - self.hardware_latency_s
 
-        # 1) 目标前馈（停更 >0.12s 时平滑衰减，不盲冲）
+        # 1) 目标前馈（停更 >0.10s 时平滑衰减，不盲冲）
         age = max(0.0, now - tts)
         vel_decay = 1.0 if age <= 0.10 else math.exp(-(age - 0.10) / 0.05)
         svx = vx_t * vel_decay
         svy = vy_t * vel_decay
+        sax = ax_t * vel_decay * ff_coh
+        say = ay_t * vel_decay * ff_coh
         t_spd = math.hypot(svx, svy)
 
         # 1.5) 真人连续跟靶生理调制（带 0.85s 冷却的折返滞后 + 轻度内圈漫游 + 呼吸增益）
@@ -1274,10 +1595,21 @@ class RemoteOverrideController:
             self._pulse_cur += pa * (self._pulse_target - self._pulse_cur)
             pulse_mult = self._pulse_cur
 
-        lead_scale = 0.25 if in_reversal else 1.0
-        lead_s = (min(0.025, age) + self.feedforward_lead_s) * lead_scale
-        lead_dx = svx * lead_s
-        lead_dy = svy * lead_s
+        eff_lead_s = max(0.0, self.feedforward_lead_s + lat_delta * 0.85)
+        lead_scale = (0.25 if in_reversal else 1.0) * (0.30 + 0.70 * ff_coh)
+        lead_s = (min(0.020, age) + eff_lead_s) * lead_scale
+        # 补偿 α-β 速度估计相位滞后 (~1.45 * target_smooth_s) 与二阶曲率，消除圆周外飘与正弦幅值放大
+        vel_est_lag_s = 1.45 * self.target_smooth_s
+        acc_pos_gain_s = (vel_est_lag_s + 0.50 * lead_s) * lead_s
+        acc_pos_x = sax * acc_pos_gain_s
+        acc_pos_y = say * acc_pos_gain_s
+        acc_pos_mag = math.hypot(acc_pos_x, acc_pos_y)
+        if acc_pos_mag > 26.0:
+            sc_ap = 26.0 / acc_pos_mag
+            acc_pos_x *= sc_ap
+            acc_pos_y *= sc_ap
+        lead_dx = svx * lead_s + acc_pos_x
+        lead_dy = svy * lead_s + acc_pos_y
         lead_mag = math.hypot(lead_dx, lead_dy)
         if lead_mag > DEFAULT_FEEDFORWARD_MAX_PX:
             sc = DEFAULT_FEEDFORWARD_MAX_PX / lead_mag
@@ -1333,7 +1665,17 @@ class RemoteOverrideController:
             with self._lock:
                 self._est_vel[0] *= math.exp(-dt / 0.020)
                 self._est_vel[1] *= math.exp(-dt / 0.020)
-                self._est_history.append((now, self._est_pos[0], self._est_pos[1], self._cum_cnt[0], self._cum_cnt[1]))
+                self._est_history.append(
+                    (
+                        now,
+                        self._est_pos[0],
+                        self._est_pos[1],
+                        self._cum_cnt[0],
+                        self._cum_cnt[1],
+                        self._abs_cum_cnt[0],
+                        self._abs_cum_cnt[1],
+                    )
+                )
             if want_click and clicked != seq:
                 if self.click_at(raw_tx, raw_ty, move=False):
                     with self._lock:
@@ -1341,15 +1683,23 @@ class RemoteOverrideController:
                         self._want_click = False
             return
 
-        # 4) 过阻尼直驱速度律：速度前馈权重 0.60（目标刹停/转弯时零惯性甩过头画圈），大误差全增益快拉回
+        # 4) 二自由度过阻尼速度律：跟踪 p_aim 与其导数 v_aim = v + a*(L + tau_vel_lag + tau_v)，精确对消幅值放大与圆周外飘
         eff_pulse = pulse_mult if core_dist < 26.0 else 1.0
-        kp_eff = (self.kp * 0.72 if self._in_hold else self.kp) * eff_pulse
-        ff_vel_gain = 0.60
+        kp_eff = (self.kp * 0.82 if self._in_hold else self.kp) * eff_pulse
+        ff_vel_gain = 0.55 + 0.45 * ff_coh
         if in_reversal and core_dist < 26.0:
             kp_eff *= 0.78
-            ff_vel_gain = 0.45
-        v_des_x = svx * ff_vel_gain + kp_eff * err_x
-        v_des_y = svy * ff_vel_gain + kp_eff * err_y
+            ff_vel_gain = min(ff_vel_gain, 0.45)
+        acc_vel_t = 1.05 * (lead_s + vel_est_lag_s + self.vel_tau_s)
+        acc_vel_x = sax * acc_vel_t
+        acc_vel_y = say * acc_vel_t
+        acc_vel_mag = math.hypot(acc_vel_x, acc_vel_y)
+        if acc_vel_mag > 280.0:
+            sc_av = 280.0 / acc_vel_mag
+            acc_vel_x *= sc_av
+            acc_vel_y *= sc_av
+        v_des_x = (svx + acc_vel_x) * ff_vel_gain + kp_eff * err_x
+        v_des_y = (svy + acc_vel_y) * ff_vel_gain + kp_eff * err_y
         v_mag = math.hypot(v_des_x, v_des_y)
         if v_mag > self.max_speed_px_s:
             sc = self.max_speed_px_s / v_mag
@@ -1386,11 +1736,33 @@ class RemoteOverrideController:
                 self._est_pos[1] = max(0.0, min(fh - 1.0, self._est_pos[1] + iy * gy))
                 self._cum_cnt[0] += ix
                 self._cum_cnt[1] += iy
-                self._est_history.append((now, self._est_pos[0], self._est_pos[1], self._cum_cnt[0], self._cum_cnt[1]))
+                self._abs_cum_cnt[0] += abs(ix)
+                self._abs_cum_cnt[1] += abs(iy)
+                self._est_history.append(
+                    (
+                        now,
+                        self._est_pos[0],
+                        self._est_pos[1],
+                        self._cum_cnt[0],
+                        self._cum_cnt[1],
+                        self._abs_cum_cnt[0],
+                        self._abs_cum_cnt[1],
+                    )
+                )
             self.stats["moves"] += 1
         else:
             with self._lock:
-                self._est_history.append((now, self._est_pos[0], self._est_pos[1], self._cum_cnt[0], self._cum_cnt[1]))
+                self._est_history.append(
+                    (
+                        now,
+                        self._est_pos[0],
+                        self._est_pos[1],
+                        self._cum_cnt[0],
+                        self._cum_cnt[1],
+                        self._abs_cum_cnt[0],
+                        self._abs_cum_cnt[1],
+                    )
+                )
 
     def _next_step_period(self, base_period: float) -> float:
         """发包周期微抖动（打散固定 100 Hz 等间隔机器节律，同时均值严格保持 base_period）。"""

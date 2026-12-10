@@ -2416,3 +2416,27 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   1. **延迟补偿存在 ~120–138 ms 残余相位滞后**：`ramp`（220 px/s）`RMSE=26.34 px / phase_lag=+119.7 ms / rmse_aligned=0.87 px`；`sinusoid`（0.50 Hz）`RMSE=50.42 px / phase_lag=+132.3 ms（正交 132.9 ms）/ amp_ratio=1.099 / rmse_aligned=11.54 px`；实机日志 `140431_2` 与 `140512_3` 对齐屏幕时间轴后 `phase_lag=170.5 / 180.1 ms`、`rmse_aligned=5.47 / 7.05 px`（占总 RMSE `22.34 / 27.68 px` 的 75%+）。根因是 Smith 预估器仅消除反馈环内振荡而保留前向纯延迟 `e^{-sL}`，且内环 `ff_vel_gain=0.60` 额外引入 `0.40/kp ≈ 53–73 ms` 稳态滞后，而 `feedforward_lead_s=25 ms`（上限 `18 px`）远不足以抵消。
   2. **增益自适应存在三处结构性缺陷**：`gain_mismatch`（`(1.80,0.70)→(0.85,1.60)`）中 `gain_y=0.70` 因 `_vision_step` 硬编码下限 `0.75` 完全停在 `1.000`（误差 `42.9%`）；X/Y 共享 `_gain_ref` 互相清零且 `ema=0.12` + `≥24 count` 窗口导致收敛需 `3~4+ s`；增益更新后未对 `_est_history` 中 `[t-L, t]` 在途管线计数重算预测位置，导致 Smith 漂移升至 `Drift95=17.87 px`。
 - 验证：`tests/test_bench_visual_servo.py` **4/4 全绿**；生成基线报告 `outputs/visual_servo_baseline_pure.json` 与 `outputs/visual_servo_baseline_d061.json`。
+
+
+---
+
+## D-063：双机视觉伺服 2-DOF 延迟补偿 + 分轴 RLS 增益自适应 + 有界在线延迟估计（tracking-only）
+- 日期：2026-12-10
+- 状态：生效（用户确认的全部基准红线一次性达标，核心 4 模块 84/84 单测全绿；待实机复核）
+- 决定：
+  1. **2-DOF 延迟补偿与抗折返甩飞**（`tools/remote_override.py` + 同步默认参数至 `web_settings.json` / `tools/input_controller.py` / `tools/web_gui_server.py`）：
+     - `submit_target` 改用**临界阻尼 α-β 滤波**（$\theta = e^{-dt/\tau}$，$\alpha = 1-\theta^2$，$\beta = (1-\theta)^2$，双实极点零谐振峰）+ 低通平滑加速度（$\tau_a = 48\text{ ms}$，幅值限幅 `2200 px/s²`）+ 前馈方向一致性门控 `_ff_coherence`（阶跃 `rmag>45 px` 清零速度/加速度防超调，急折返/急刹快速降权防甩飞）；
+     - 内环跟踪目标提前点 $p_{\text{aim}} = p + v L + a(\tau_{\text{vel\_lag}} + 0.5 L)L$ 及其导数 $v_{\text{aim}} = v + a(L + \tau_{\text{vel\_lag}} + \tau_v)$，精确对消 `(s+kp)` 零极点、抑制正弦幅值放大与圆周外飘；`ff_vel_gain = 0.55 + 0.45 * coh`（平滑段 `1.0` 零稳态滞后，急折返降权至 `0.55`）；调定默认参数 `remote_feedforward_lead_s=0.078`、`remote_kp=9.0`、`remote_vel_tau_s=0.024`（内环阻尼比 $\zeta = 1.076 > 1.0$ 严格过阻尼）、`remote_target_smooth_s=0.022`、`remote_drift_corr_gain=0.32`、`DEFAULT_FEEDFORWARD_MAX_PX=55.0`。
+  2. **分轴独立遗忘因子 RLS 增益自适应 + 在途管线重投影**：
+     - 放开 `_vision_step` 硬编码下限 `0.75` 至全范围 `[DEFAULT_GAIN_MIN, DEFAULT_GAIN_MAX]`（`[0.35, 4.5]`）；
+     - `_est_history` 扩至 `maxlen=256` 并记录累计绝对步数 `abs_cum_cnt`，X/Y 独立检索满足 `dt ≥ 48 ms`、`|dc| ≥ 8 count`、单调比 `|dc|/dpath ≥ 0.80` 的最近锚点，执行遗忘因子 RLS（$\lambda=0.80$ + Huber 稳健方差 + 连续 2 帧大偏差方差唤醒）；
+     - 增益更新后立即按新增益重投影 `_est_pos` 与 `_est_history` 中 `[t_obs - L, t_obs]` 在途管线位移，消除增益跳变引发的 Smith 漂移尖峰。
+  3. **有界慢速在线延迟估计 + 轻量鲁棒 Smith 滤波**：
+     - 在 `[60, 160] ms` 内以 `5 ms` 网格 + 抛物线子采样细化，对 2 帧观测位移与命令计数做**分轴去均值归一化互相关**（对非对称增益失配完全免疫），要求运动能量与方差激励充分才更新（匀速/静止绝不误估），变化率限幅 `≤ 50 ms/s`；
+     - Smith 漂移融合增加一阶低通滤波 `_drift_ema`，大跳变（`>120 px`）旁路直拉，状态字典暴露 `est_latency_ms`。
+- 原因：
+  - D-062 基线定量证明了旧方案 `120~138 ms` 滞后来自 Smith 预估器未补偿前向延迟、内环 `ff_vel_gain=0.60` 与 `18 px` 封顶；同时 `0.75` 截断、X/Y 共享重置与未重投影在途管线导致低增益卡死、跳变收敛 `3~4+ s` 与 `Drift95=17.87 px`。
+- 验证结果：
+  - **纯伺服标准基准（`L=100ms`, `--no-human`）**：`ramp` `RMSE 26.34→3.20 px / lag +119.7→+14.0 ms`；`sinusoid` `50.42→11.59 px / p90 70.04→19.93 / lag +132.3→+12.6 ms`；`circle` `44.31→4.00 px / p90 45.65→4.61 / lag +129.7→+1.4 ms / radial +8.27→+3.76 px`；`random` `48.83→16.62 px / p90 71.68→18.88 / lag +138.0→+11.8 ms`；`step` `overshoot=0.2%`；`gain_mismatch` 两阶段收敛 `[0.25, 0.20]s` & `[0.40, 0.22]s`、`Drift95 17.87→5.24 px`；`latency_mismatch` `est_lat=133.0 ms / radial +16.20→+6.16 px / Drift95 4.06→2.25 px`。
+  - **三局实机目标流回放（`L=100ms`, `--no-human`）**：`140351_1` `RMSE 24.24→20.11 / lag 139.3→88.2 ms`；`140431_2` `16.02→13.30 / lag 116.4→64.8 ms`；`140512_3` `22.55→19.04 / max 92.45→75.67 / lag 130.9→83.1 ms`。
+  - **测试**：双机与伺服核心 4 模块 **84/84 全绿**（含新增 3 项验收红线单测）；全量 400 项在系统 Python 下 **399/400 通过**（唯一失败为既有本地模式 `test_mouse_follower_safety` 的 `abcurves` 子用例，因系统 Python 无 `numba` 且搬迁后 `.venv` 待重建）。

@@ -1,0 +1,263 @@
+{
+  "config": {
+    "latency_ms": 100.0,
+    "infer_delay_ms": 0.0,
+    "target_hz": 50.0,
+    "target_noise_px": 0.0,
+    "obs_noise_px": 0.0,
+    "no_human": false,
+    "controller_params": {
+      "locate_conf": 0.75,
+      "damping": 0.72,
+      "max_step_px": 90.0,
+      "settle_px": 5.0,
+      "settle_delay_s": 0.1,
+      "initial_gain": 1.0,
+      "feedforward_lead_s": 0.078,
+      "output_hz": 100.0,
+      "vision_period_s": 0.025,
+      "hardware_latency_s": 0.1,
+      "kp": 9.0,
+      "vel_tau_s": 0.024,
+      "max_speed_px_s": 950.0,
+      "max_micro_step_cnt": 10,
+      "drift_corr_gain": 0.32,
+      "hold_enter_px": 8.0,
+      "hold_exit_px": 14.0,
+      "target_smooth_s": 0.022,
+      "arc_max_ratio": 0.025,
+      "human_pursuit_enabled": true,
+      "human_aim_drift_px": 5.0,
+      "human_reversal_lag_s": 0.055,
+      "human_cadence_jitter": 0.16
+    }
+  },
+  "benchmarks": [
+    {
+      "scenario": "step",
+      "description": "±160 px 周期阶跃（1.5 s 间隔，考察上升/调节时间、超调与稳态误差）",
+      "plant_latency_ms": 100.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 6001,
+      "rmse_px": 55.5,
+      "mean_px": 25.92,
+      "p50_px": 4.12,
+      "p90_px": 137.0,
+      "max_px": 160.0,
+      "phase_lag_ms": 212.6,
+      "rmse_aligned_px": 16.19,
+      "smith_drift_p50_px": 0.0,
+      "smith_drift_p95_px": 3.94,
+      "reversal_rate_pct": 3.26,
+      "max_step_cnt": 10,
+      "final_gain": [
+        1.082,
+        1.0
+      ],
+      "final_est_latency_ms": 101.0,
+      "step_metrics": {
+        "rise_ms": 213.0,
+        "settle_5pct_ms": 486.8,
+        "overshoot_pct": 0.0,
+        "steady_state_err_px": 4.5
+      }
+    },
+    {
+      "scenario": "ramp",
+      "description": "220 px/s 匀速水平斜坡（考察稳态速度滞后与前馈补偿）",
+      "plant_latency_ms": 100.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 3201,
+      "rmse_px": 3.6,
+      "mean_px": 3.23,
+      "p50_px": 2.84,
+      "p90_px": 5.7,
+      "max_px": 7.78,
+      "phase_lag_ms": 13.7,
+      "rmse_aligned_px": 1.8,
+      "smith_drift_p50_px": 0.9,
+      "smith_drift_p95_px": 1.82,
+      "reversal_rate_pct": 0.0,
+      "max_step_cnt": 5,
+      "final_gain": [
+        1.003,
+        1.0
+      ],
+      "final_est_latency_ms": 102.7
+    },
+    {
+      "scenario": "sinusoid",
+      "description": "0.50 Hz / ±160 px 正弦（峰值 503 px/s，精确度量相位滞后与幅值比）",
+      "plant_latency_ms": 100.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 6001,
+      "rmse_px": 13.35,
+      "mean_px": 11.22,
+      "p50_px": 9.59,
+      "p90_px": 21.41,
+      "max_px": 39.24,
+      "phase_lag_ms": 11.2,
+      "rmse_aligned_px": 13.06,
+      "smith_drift_p50_px": 1.1,
+      "smith_drift_p95_px": 3.24,
+      "reversal_rate_pct": 1.44,
+      "max_step_cnt": 10,
+      "final_gain": [
+        1.003,
+        1.0
+      ],
+      "final_est_latency_ms": 105.2,
+      "sinusoid_metrics": {
+        "quadrature_phase_lag_ms": 11.2,
+        "amplitude_ratio": 1.096
+      }
+    },
+    {
+      "scenario": "circle",
+      "description": "2D 匀速圆周（R=130 px, 0.40 Hz, 327 px/s，考察径向切弯与相位滞后）",
+      "plant_latency_ms": 100.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 5001,
+      "rmse_px": 5.05,
+      "mean_px": 4.7,
+      "p50_px": 5.14,
+      "p90_px": 6.77,
+      "max_px": 8.64,
+      "phase_lag_ms": 0.6,
+      "rmse_aligned_px": 4.92,
+      "smith_drift_p50_px": 1.21,
+      "smith_drift_p95_px": 2.41,
+      "reversal_rate_pct": 0.0,
+      "max_step_cnt": 7,
+      "final_gain": [
+        0.979,
+        0.974
+      ],
+      "final_est_latency_ms": 108.1,
+      "circle_metrics": {
+        "radial_bias_px": 3.98,
+        "radial_rmse_px": 4.55
+      }
+    },
+    {
+      "scenario": "random",
+      "description": "不可预测多频 2D 随机运动 + 急折返（模拟真实客户端目标）",
+      "plant_latency_ms": 100.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 7001,
+      "rmse_px": 18.1,
+      "mean_px": 14.36,
+      "p50_px": 11.54,
+      "p90_px": 23.21,
+      "max_px": 71.81,
+      "phase_lag_ms": 13.7,
+      "rmse_aligned_px": 17.79,
+      "smith_drift_p50_px": 0.91,
+      "smith_drift_p95_px": 2.66,
+      "reversal_rate_pct": 1.08,
+      "max_step_cnt": 8,
+      "final_gain": [
+        0.996,
+        1.007
+      ],
+      "final_est_latency_ms": 102.8
+    },
+    {
+      "scenario": "gain_mismatch",
+      "description": "非对称增益失配 (1.80, 0.70) → t=4s 跳变 (0.85, 1.60)（检验增益自适应）",
+      "plant_latency_ms": 100.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 7001,
+      "rmse_px": 13.2,
+      "mean_px": 7.98,
+      "p50_px": 5.59,
+      "p90_px": 9.52,
+      "max_px": 69.59,
+      "phase_lag_ms": -2.9,
+      "rmse_aligned_px": 13.51,
+      "smith_drift_p50_px": 1.14,
+      "smith_drift_p95_px": 3.39,
+      "reversal_rate_pct": 0.16,
+      "max_step_cnt": 7,
+      "final_gain": [
+        0.851,
+        1.538
+      ],
+      "final_est_latency_ms": 102.5,
+      "gain_metrics": {
+        "phase1_0_4s": {
+          "true_gain": [
+            1.8,
+            0.7
+          ],
+          "end_est_gain": [
+            1.753,
+            0.692
+          ],
+          "end_rel_err_pct": [
+            2.6,
+            1.2
+          ],
+          "converge_10pct_s": [
+            0.25,
+            0.2
+          ]
+        },
+        "phase2_4_8s": {
+          "true_gain": [
+            0.85,
+            1.6
+          ],
+          "end_est_gain": [
+            0.851,
+            1.538
+          ],
+          "end_rel_err_pct": [
+            0.1,
+            3.9
+          ],
+          "converge_10pct_s": [
+            0.38,
+            0.17
+          ]
+        }
+      }
+    },
+    {
+      "scenario": "latency_mismatch",
+      "description": "延迟失配（真实 +30 ms vs 控制器标称值，2D 圆周鲁棒性测试）",
+      "plant_latency_ms": 130.0,
+      "controller_latency_ms": 100.0,
+      "infer_delay_ms": 0.0,
+      "samples": 5001,
+      "rmse_px": 7.44,
+      "mean_px": 7.14,
+      "p50_px": 7.08,
+      "p90_px": 9.98,
+      "max_px": 15.1,
+      "phase_lag_ms": 3.1,
+      "rmse_aligned_px": 7.25,
+      "smith_drift_p50_px": 1.42,
+      "smith_drift_p95_px": 2.83,
+      "reversal_rate_pct": 0.0,
+      "max_step_cnt": 8,
+      "final_gain": [
+        1.003,
+        1.053
+      ],
+      "final_est_latency_ms": 132.7,
+      "circle_metrics": {
+        "radial_bias_px": 6.59,
+        "radial_rmse_px": 6.89
+      }
+    }
+  ],
+  "sessions": [],
+  "session_replays": []
+}
