@@ -3,7 +3,16 @@
 最后更新：2026-12-10
 
 ## 已完成
-### 本次：双机连续跟靶三项拟人化增强 + 连续跟随签名评测 + 默认视觉权重切至 v3（D-066，2026-12-11）
+### 本次：内置环形缓存录像（环缓冲直录 MP4，19s 窗 + 非阻塞延迟收尾 + 退出强制结算，D-067，2026-12-11）
+
+- **新模块** `tools/ring_buffer_recorder.py`：`deque + RLock` 环形缓存，**19.0s 时间窗**（所有者指定，非 40s）与 `max_memory_mb=4096` 双淘汰；`schedule_save/poll_flush` **非阻塞** 0.45s 延迟收尾；后台单写盘线程（`queue(maxsize=3)`，daemon）；编码 FPS 按真实时间跨度 `(n-1)/span` 钳 `[10,120]`；`cleanup_old_recordings` 保留最近 20；`status()` 暴露缓存帧数/时长/内存/上次落盘。
+- **接线**（`tools/web_gui_server.py`）：`push_frame + poll_flush` 在主循环新帧处（L1032-1033）；`just_exited_active` 时按 `replay_record_mode` 分发（`builtin` → `schedule_save`；`hotkey` → 原 `simulate_hotkey`，L1291-1305）；`/api/status` 合并 `ring_recorder.status()`（L1551-1552）；网页「小游戏结束后自动录像」新增录像方式下拉 + 缓存时长 + 最大保留数（L2017-2032、L2358-2363、L2392-2396）。
+- **退出不丢最后一局**：新增 `FrameRingBufferRecorder.force_flush()`，`/api/shutdown` 的 `_delayed_exit` 先 `force_flush()` 再 `close(wait_timeout=3.0)` 才 `os._exit(0)`。
+- **验证**：`tests/test_ring_buffer_recorder.py` **6/6 OK**（含真实 MP4 写盘 + `VideoCapture` 读回 44 帧 @30fps；新增 force_flush 用例 10 帧 @30fps）。
+- **已知限制（按所有者决定不复用单机）**：本机 `ThreadedWindowCapture` 用双缓冲复用数组（`window_capture.py:591-599`），录像器存引用会**帧别名**；**双机 SHM 模式每次 `.copy()`，无此问题**，后续运行场景全部为双机。
+- **环境阻塞（非本次改动）**：`mousegame\.venv` 的 `tempfile` 在本机 `os.open(...,0o600)` 报 EACCES/卡住，`unittest discover` 在该 venv 里跑不起来；以上 6 项是借用另一个可用解释器（`maple` 的 venv）跑的。
+
+### 上轮：双机连续跟靶三项拟人化增强 + 连续跟随签名评测 + 默认视觉权重切至 v3（D-066，2026-12-11）
 - **三项拟人化增强（`tools/remote_override.py`，全部受 `human_pursuit_enabled` 控制，零改动 D-065 主干）**：
   1. **安全区轻量微停顿**：`core_dist ≤ 24 px`、非急折返、非远距赶路且 `t_spd ≤ 280 px/s` 时按泊松速率（`0.40 Hz / 40~80 ms`，冷却 `0.95~1.80 s`）触发短停顿并维护 `_est_history` 保 Smith 同步；一旦 `core_dist > 28 px`、急折返或目标高速逃逸立即打断恢复追靶。
   2. **远距赶路（`dist > 70 px`）钟形起步缓冲与单次受控小过冲**：余弦 S 曲线 `95 ms` 起步速度/增益斜坡（`0.22× → 1.00×`），避免阶跃第一帧顶满 `max_speed_px_s`；高速逼近（`peak_spd ≥ 260 px/s`）进圈（`≤22 px`）后允许 1 次 `~6.5 px`（上限 `12 px`，冷却 `0.65 s`）受控小过冲再柔和回拉收敛。

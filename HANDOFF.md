@@ -1,8 +1,13 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-11（D-066）
+最后更新：2026-12-11（D-067）
 
 > **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
+
+> **D-067 速览（内置环形缓存录像，2026-12-11）**：新增 `tools/ring_buffer_recorder.py`（19s 环形缓存 + 非阻塞 0.45s 收尾 + 后台异步 MP4 + 保留最近 20 个）；
+> 接入 `tools/web_gui_server.py` 主循环与 `/api/status`，网页新增「录像方式（内置/外部热键）」下拉与缓存时长/保留数控件；
+> 新增 `force_flush()`：`/api/shutdown` 退出前先结算已预约的一局再 `os._exit`。单测 `tests/test_ring_buffer_recorder.py` **6/6 OK**。
+> **只保证双机模式**：本机 WGC 双缓冲复用数组会让存引用产生帧别名，后续运行场景全部为双机（SHM 每次 `.copy()`）。
 
 ## 推荐阅读顺序
 1. `HANDOFF.md`：先看当前状态和接手后的第一步。

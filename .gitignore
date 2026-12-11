@@ -15,8 +15,9 @@ __pycache__/
 *.pt
 *.onnx
 *.engine
-# 265 MB 逐帧会话日志、临时目录、旧代码备份、22 MB 状态流
+# 265 MB 逐帧会话日志、临时目录、旧代码备份、22 MB 状态流、内置录像
 /outputs/sessions/
+/outputs/recordings/
 /outputs/tmp/
 /outputs/diag/
 /outputs/code_backup_*/

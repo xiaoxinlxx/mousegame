@@ -35,6 +35,7 @@ from tools.preview_hud import draw_hud, draw_minimized_placeholder
 from tools.input_controller import SettingsManager, MouseFollower, simulate_hotkey, ensure_default_desktop
 from tools.override_client import OverrideClient
 from tools.remote_override import RemoteOverrideController
+from tools.ring_buffer_recorder import FrameRingBufferRecorder
 from tools.motion_telemetry import SessionJSONLWriter, SCHEMA_VERSION as MOTION_SCHEMA_VERSION, summarize
 from tools.runtime_identity import runtime_identity
 from tools.yolo_preview import candidate_snapshot, draw_yolo_candidates
@@ -388,6 +389,12 @@ class GlobalWebEngine:
         self._result_last_check = 0.0
         self._result_last_kind = ""
         self._result_rng = random.Random()
+        self.ring_recorder = FrameRingBufferRecorder(
+            enabled=self._is_builtin_recorder_enabled(),
+            buffer_seconds=float(self.settings_manager.get("replay_buffer_seconds", 19.0)),
+            post_roll_s=float(self.settings_manager.get("replay_post_roll_s", 0.45)),
+            max_keep=int(self.settings_manager.get("replay_max_keep", 20)),
+        )
         self.running = True
         self.target_fps = float(target_fps)
         self.frame_interval = 1.0 / self.target_fps if self.target_fps > 0 else 0.0
@@ -437,6 +444,19 @@ class GlobalWebEngine:
         
         self.encoder_thread = threading.Thread(target=self._encoder_loop, daemon=True, name="JpegEncoderWorker")
         self.encoder_thread.start()
+
+    def _is_builtin_recorder_enabled(self) -> bool:
+        enabled = bool(self.settings_manager.get("replay_record_enabled", True))
+        mode = str(self.settings_manager.get("replay_record_mode", "builtin") or "builtin").strip().lower()
+        return enabled and mode != "hotkey"
+
+    def _sync_ring_recorder_settings(self) -> None:
+        self.ring_recorder.configure(
+            enabled=self._is_builtin_recorder_enabled(),
+            buffer_seconds=float(self.settings_manager.get("replay_buffer_seconds", 19.0)),
+            post_roll_s=float(self.settings_manager.get("replay_post_roll_s", 0.45)),
+            max_keep=int(self.settings_manager.get("replay_max_keep", 20)),
+        )
 
     def _make_state_machine(self, detector=None, identity_model=None):
         detector = detector if detector is not None else self.model_selection.detector or MissingModelDetector()
@@ -919,6 +939,7 @@ class GlobalWebEngine:
                 self.capturer.close()
                 self.capturer = None
             self._stop_remote_session("target_changed")
+            self.ring_recorder.clear()
             self.target_hwnd = hwnd
             self.target_title = title
             self.state_machine = self._make_state_machine()
@@ -1006,6 +1027,10 @@ class GlobalWebEngine:
 
                 last_frame_id = frame_id
                 now = time.perf_counter()
+
+                # 内置环形缓存录像：推入纯净采集帧并检查非阻塞延迟收尾存盘
+                self.ring_recorder.push_frame(frame, timestamp=now)
+                self.ring_recorder.poll_flush(now=now)
 
                 # 新捕获帧速率；算法调用速率和编码速率分别统计，避免混淆。
                 fps_frame_count += 1
@@ -1110,6 +1135,7 @@ class GlobalWebEngine:
                         self.logger.end_session()
                         self.mouse_follower.on_game_ended()
                         self._stop_remote_session("exception")
+                        self.ring_recorder.cancel_pending()
                     continue
 
                 self.mouse_follower.telemetry.mark_infer_done()
@@ -1261,13 +1287,22 @@ class GlobalWebEngine:
                     else:
                         self._stop_remote_session("game_end")
 
-                    # 触发即时回放录像
+                    # 触发即时回放录像（内置环形缓存直录 MP4 或外部热键触发）
                     if self.settings_manager.get("replay_record_enabled", True):
-                        replay_key = self.settings_manager.get("replay_hotkey", "Alt+F10")
-                        def _delayed_replay(rk):
-                            time.sleep(0.3)
-                            simulate_hotkey(rk)
-                        threading.Thread(target=_delayed_replay, args=(replay_key,), daemon=True).start()
+                        replay_mode = str(
+                            self.settings_manager.get("replay_record_mode", "builtin") or "builtin"
+                        ).strip().lower()
+                        if replay_mode == "hotkey":
+                            replay_key = self.settings_manager.get("replay_hotkey", "Alt+F10")
+                            def _delayed_replay(rk):
+                                time.sleep(0.3)
+                                simulate_hotkey(rk)
+                            threading.Thread(target=_delayed_replay, args=(replay_key,), daemon=True).start()
+                        else:
+                            self.ring_recorder.schedule_save(
+                                now=now,
+                                target_shape=sm_res.target_shape,
+                            )
 
                 # 记录遥测数据
                 self.state_name = sm_res.state.name
@@ -1309,6 +1344,7 @@ class GlobalWebEngine:
                 if in_active_session:
                     in_active_session = False
                     self.logger.end_session()
+                    self.ring_recorder.cancel_pending()
                 # 双机模式自动等待/附着 LocalKVM_Frame_v1 画面输出（支持先开订阅端、后开发布端，或发布端重启后自愈）
                 if bool(self.settings_manager.get("remote_override_enabled", False)):
                     now_r = time.perf_counter()
@@ -1511,6 +1547,10 @@ class GlobalWebEngine:
                 "mouse_target_screen": self.mouse_follower.last_target_screen,
                 "mouse_motion": self.mouse_follower.get_motion_status(),
                 "motion_latency": self.mouse_follower.get_latency_status(),
+                "recorder": {
+                    "mode": str(self.settings_manager.get("replay_record_mode", "builtin") or "builtin"),
+                    **self.ring_recorder.status(),
+                },
                 "false_lock": {
                     "active": fl_active,
                     "remaining_sec": rem_sec,
@@ -1529,6 +1569,7 @@ class GlobalWebEngine:
     def update_settings(self, new_settings: dict):
         before = bool(self.settings_manager.get("remote_override_enabled", False))
         saved = self.settings_manager.save(new_settings)
+        self._sync_ring_recorder_settings()
         after = bool(self.settings_manager.get("remote_override_enabled", False))
         if before != after:
             self._apply_remote_toggle(after)
@@ -1965,14 +2006,31 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="switch-row">
                     <div class="switch-label">
                         <span>小游戏结束后自动录像</span>
-                        <span class="switch-desc">结束瞬间自动触发显卡即时回放</span>
+                        <span class="switch-desc">内置环形缓存直录 MP4 或触发外部回放热键</span>
                     </div>
                     <label class="toggle-switch">
-                        <input type="checkbox" id="chk-replay-record" onchange="saveSettings()">
+                        <input type="checkbox" id="chk-replay-record" onchange="updateReplayRecordControls(); saveSettings()">
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="form-group" style="margin-top: 8px; margin-bottom: 6px;">
+                    <label for="sel-replay-mode">录像方式：</label>
+                    <select id="sel-replay-mode" onchange="updateReplayRecordControls(); saveSettings()" style="width: 100%; background: var(--bg-primary); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; color: var(--text-primary); font-size: 0.85rem;">
+                        <option value="builtin">内置采集直录 MP4（内存环形缓存，无 HUD 遮挡）</option>
+                        <option value="hotkey">外部热键触发（如 N 卡 Alt+F10）</option>
+                    </select>
+                </div>
+                <div id="replay-builtin-group" style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; margin-bottom: 6px;">
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-replay-buffer-s">缓存时长 (秒，默认 19)：</label>
+                        <input type="number" id="inp-replay-buffer-s" min="5" max="60" step="1" value="19" onchange="saveSettings()">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-replay-max-keep">最多保留文件数 (0=不限)：</label>
+                        <input type="number" id="inp-replay-max-keep" min="0" max="200" step="1" value="20" onchange="saveSettings()">
+                    </div>
+                </div>
+                <div id="replay-hotkey-group" class="form-group" style="margin-top: 8px; margin-bottom: 6px; display: none;">
                     <label for="inp-replay-hotkey">即时回放按键 (N卡默认 Alt+F10)：</label>
                     <div style="display: flex; gap: 8px;">
                         <input type="text" id="inp-replay-hotkey" placeholder="如 Alt+F10" value="Alt+F10">
@@ -2285,10 +2343,24 @@ HTML_PAGE = """<!DOCTYPE html>
                 updateMouseMotionControls();
                 document.getElementById('inp-mouse-hotkey').value = data.mouse_interrupt_hotkey || 'F7';
                 document.getElementById('chk-replay-record').checked = (data.replay_record_enabled !== false);
+                document.getElementById('sel-replay-mode').value = (data.replay_record_mode === 'hotkey') ? 'hotkey' : 'builtin';
+                const bufSec = Number(data.replay_buffer_seconds);
+                document.getElementById('inp-replay-buffer-s').value = Number.isFinite(bufSec) ? Math.max(5, Math.min(60, bufSec)) : 19;
+                const maxKeep = Number(data.replay_max_keep);
+                document.getElementById('inp-replay-max-keep').value = Number.isFinite(maxKeep) ? Math.max(0, Math.min(200, maxKeep)) : 20;
                 document.getElementById('inp-replay-hotkey').value = data.replay_hotkey || 'Alt+F10';
+                updateReplayRecordControls();
             } catch(e) {
                 console.error(e);
             }
+        }
+
+        function updateReplayRecordControls() {
+            const enabled = document.getElementById('chk-replay-record').checked;
+            const mode = document.getElementById('sel-replay-mode').value || 'builtin';
+            document.getElementById('sel-replay-mode').disabled = !enabled;
+            document.getElementById('replay-builtin-group').style.display = (enabled && mode === 'builtin') ? 'grid' : 'none';
+            document.getElementById('replay-hotkey-group').style.display = (enabled && mode === 'hotkey') ? 'block' : 'none';
         }
 
         async function saveSettings() {
@@ -2318,6 +2390,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 mouse_target_coast_ms: Math.max(0, Math.min(200, Number(document.getElementById('inp-mouse-target-coast').value) || 0)),
                 mouse_target_filter_ms: Math.max(0, Math.min(160, Number(document.getElementById('inp-mouse-target-filter').value) || 0)),
                 replay_record_enabled: document.getElementById('chk-replay-record').checked,
+                replay_record_mode: document.getElementById('sel-replay-mode').value || 'builtin',
+                replay_buffer_seconds: Math.max(5, Math.min(60, Number(document.getElementById('inp-replay-buffer-s').value) || 19)),
+                replay_max_keep: Math.max(0, Math.min(200, Number(document.getElementById('inp-replay-max-keep').value) || 0)),
                 replay_hotkey: document.getElementById('inp-replay-hotkey').value.trim() || 'Alt+F10'
             };
             try {
@@ -2990,6 +3065,15 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             def _delayed_exit():
                 time.sleep(0.5)
                 global_engine.running = False
+                # D-067：退出前先把已预约的内置录像结算掉并等后台写盘线程收尾；
+                # 否则 os._exit() 会把 daemon 写盘线程连同这一局的 MP4 一起杀掉。
+                try:
+                    _rec = getattr(global_engine, "ring_recorder", None)
+                    if _rec is not None:
+                        _rec.force_flush()
+                        _rec.close(wait_timeout=3.0)
+                except Exception:
+                    pass
                 os._exit(0)
 
             threading.Thread(target=_delayed_exit, daemon=True).start()

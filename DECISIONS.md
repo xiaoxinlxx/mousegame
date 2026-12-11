@@ -2513,3 +2513,24 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   - **纯伺服 `--no-human`（`L=100ms`）**：7 项基准与 D-065 **逐位零回退**（`step 54.87 / 0.0%`、`ramp 3.09 / +13.4ms`、`sinusoid 11.33 / +10.1ms`、`circle 4.00 / +1.5ms`、`random 16.79 / +9.8ms`、`gain_mismatch Drift95=3.48`、`latency_mismatch Drift95=2.50`）。
   - **拟人模式（默认 `L=100ms`）**：`step overshoot=3.4% / settle=455.5ms`（较纯伺服更快收稳且零震荡）；动态场景 `≤30px` 命中率 `ramp 100.0% / sinusoid 96.5% / circle 100.0% / random 92.7% / gain_mismatch 95.1% / latency_mismatch 100.0%`，`Rev%` 保持 `0.00%~1.45%`；22s 实机轨迹回放（`081033_1`）`≤30px=99.8%`、`Rev%=1.77%`（低于纯伺服 `1.90%`）、触发 `6` 次安全区微停顿、`gap50/90/99=10.0/12.0/31.0ms`、`pause=0.72/s (52.0ms, 5.1%)`、`jit=0.28px`。
   - **单测**：`test_remote_override` + `test_bench_visual_servo` + `test_temporal_yolo_tracker` **67/67 全绿**；全量 `python -m unittest discover -s tests` **402/402 全绿（43.7s）**。
+
+## D-067：内置环形缓存录像（内存环缓冲直录 MP4），只保证双机模式
+
+- 背景：原先「小游戏结束后自动录像」靠外部热键（如 N 卡 Alt+F10）触发，依赖第三方、开始时间不可控、拿不到结算那一瞬。
+- 决定：
+  1. 新增 `tools/ring_buffer_recorder.py`：进程内维护 **19.0 秒**环形缓存（所有者指定，非方案初稿的 40 秒），
+     按「时间窗 + `max_memory_mb`」双淘汰；`schedule_save/poll_flush` 实现**非阻塞** 0.45 秒延迟收尾；
+     后台单线程（`queue(maxsize=3)`）异步编码 `mp4v`；编码 FPS 用真实时间跨度 `(n-1)/span` 钳 `[10,120]`；
+     `outputs/recordings/` 只保留最近 20 个。
+  2. `tools/web_gui_server.py` 主循环每新帧 `push_frame + poll_flush`；`just_exited_active` 按 `replay_record_mode` 分发
+     （`builtin` 走环缓冲，`hotkey` 保留原行为）；`/api/status` 暴露缓存帧数/时长/内存/上次落盘；网页提供录像方式、缓存时长、保留数控件。
+  3. **退出结算**：新增 `force_flush()`，`/api/shutdown` 的 `_delayed_exit` 先结算再 `close(wait_timeout=3.0)`，最后才 `os._exit(0)`。
+  4. **范围只含双机**：录像帧引用 SHM 读取端的独立拷贝（`_pump()` 每次 `.copy()`）；本机 `ThreadedWindowCapture` 的双缓冲复用数组
+     会造成帧别名，按所有者决定**不修、不支持单机**，由本节记录为已知限制。
+- 原因：无人值守场景下「结束瞬间有没有录到」比「省一点 CPU」重要；而 19s 窗已覆盖一次完整小游戏，更长会吃光内存。
+- 影响面：`tools/ring_buffer_recorder.py`（新）、`tools/web_gui_server.py`、`web_settings.json`、`tools/input_controller.py`（默认值）、
+  `.gitignore`（`/outputs/recordings/`）、`tests/test_ring_buffer_recorder.py`（新）。协议、端口、既有跟随逻辑零改动。
+- 验证：`tests/test_ring_buffer_recorder.py` **6/6 OK**（真实 MP4 写盘 + `VideoCapture` 读回 44 帧 @30fps；force_flush 用例 10 帧）。
+  跨模块回归（`test_shared_frame_source` + `test_remote_override`）在本机借用可用解释器跑得 66/73，其余 7 项因该解释器缺 `mss` 而报错（环境差异，非改动引起）。
+- 已知环境问题：`mousegame\.venv` 的 `tempfile` 在本机 `os.open(...,0o600)` 返回 EACCES/卡住，`unittest discover` 在该 venv 内跑不起来，待重建 venv。
+- 状态：生效。

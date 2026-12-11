@@ -260,6 +260,10 @@ class SettingsManager:
         "mouse_pause_max_err_px": 25.0,
         "motion_session_log_enabled": True,
         "replay_record_enabled": True,
+        "replay_record_mode": "builtin",
+        "replay_buffer_seconds": 19.0,
+        "replay_post_roll_s": 0.45,
+        "replay_max_keep": 20,
         "replay_hotkey": "Alt+F10",
     }
 

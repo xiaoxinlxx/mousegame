@@ -165,3 +165,15 @@
 - 真实第一档安全场景、各模式量化阈值与最终默认后端：待实测/待确认。
 - 量化基础设施（阶段 A/B/E）已落地；阶段 C/D 的收益目前**只在阻尼后端、且只在离线仿真中**得到证明（−39%~−44%，小目标素材持平），不得据此宣称实机已验收。
 - 前馈提前量必须按本机实测 capture→result p50 校准，不得直接沿用离线值或对方数值。
+
+## 内置环形缓存录像约定（D-067）
+
+- **只服务双机模式**：录像帧直接引用 `LocalKVM_Frame_v1` 共享内存读取端返回的独立拷贝（`shared_frame_source.py` 的 `_pump()` 每次 `.copy()`）。
+  本机 `ThreadedWindowCapture` 是双缓冲复用数组，**不得**把那里的 `latest_frame` 直接塞进环形缓存（会帧别名）；单机模式已明确不在支持范围。
+- **缓存窗口 19.0 秒**（所有者指定）：1366×768×3 ≈ 3.0 MB/帧，19s@30fps ≈ 1.7 GB；`max_memory_mb=4096` 只作兜底，不得调高到把识别线程挤爆。
+  不做 `max_frames` 上限（时间窗 + 内存上限已足够）。
+- **收尾必须非阻塞**：`schedule_save()` 只记 `now + post_roll_s(0.45)`，由主循环 `poll_flush()` 到期冻结快照并投递；**禁止**在游戏结束分支里 `sleep`。
+- **写盘只允许一个后台线程**（`queue(maxsize=3)`）：真实 MP4 编码耗时随缓存帧数线性增长，主循环与控鼠线程不得被它拖慢。
+- **退出必须结算**：`/api/shutdown` 走 `force_flush()` → `close(wait_timeout=3.0)` → `os._exit(0)`；直接 `os._exit` 会丢掉最后一局。
+- **配置键**（`web_settings.json`，全部向后兼容）：`replay_record_enabled` / `replay_record_mode`(`builtin|hotkey`) /
+  `replay_buffer_seconds`(19.0) / `replay_post_roll_s`(0.45) / `replay_max_keep`(20) / `replay_hotkey`。
