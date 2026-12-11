@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-10（D-065）
+最后更新：2026-12-11（D-065 实机复测验收）
 
 > **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
 
@@ -25,7 +25,8 @@
   - **核心归因**：抖动并非模型退化（同条件 V3 实机 `conf 0.81/0.81, max 66~73px` 反而比 V2 第 2 局 `conf 0.61, max 226.6px` 更稳），而是 D-063 控制环两处实机退化叠加：① 短窗口 RLS（`dt≥48ms, r_eff=3.5` + 无符号连错）在 60 fps UVC `±12~16ms` 帧到达抖动下每局触发 ~270 次增益暴跳（`gx/gy ∈ [0.56, 1.52]`、单跳 `0.67`）；② 临界阻尼 `tau=22ms` + 二阶加速度前馈 `sax/say` 放大实机 36 FPS YOLO 框抖动（`cur_rev` 从 D-060 的 `4.5%` 飙至 `16.4%~17.9%`）。
   - **改动范围**：`tools/remote_override.py`（稳态长窗 `≥145ms` + 速度相关方差 + 带符号同向 Smith 漂移一致阶跃确认的 RLS；二阶差分在线噪声底 `_target_noise_px` 驱动二阶加速度衰减与滤波/惯性自适应；延迟估计大跳变保护与 `≤12ms` 单步限幅）、`tools/web_gui_server.py`（`motion_params` 补录 `est_latency_ms` / `target_noise_px`）、`tests/test_bench_visual_servo.py`（新增 UVC 抖动免疫与噪声目标平滑回归单测）。
   - **实测/回放结果**：5 局真实目标流带 `±12ms` UVC 抖动回放中，`V3/224435` `eJit 4.90→2.34px`、`cRev 9.0%→2.0%`、`gx [0.68,1.38]→[0.95,1.03]`；`V2/224706` `eJit 4.54→2.18px`、`cRev 7.3%→0.9%`、`gx [0.70,1.17]→[0.95,1.03]`；27 组最高 `±24ms` 极端压测零增益暴跳；7 项纯伺服基准全部通过（`gain_mismatch Drift95=3.48px`、`latency_mismatch Drift95=2.50px`）；全量单测 **398/398 全绿（32.3s）**。
-  - **接手第一步**：请用户重启 `启动网页端.cmd` 在真实双机硬件上实测 V3 与 V2 各 1~2 局验证丝滑度（可发新 `session_*.jsonl` 复核 `gain_x/y`、`est_latency_ms`、`target_noise_px` 与 `cur_rev%`），再决定是否将 `models/lie_yolo11n_temporal_v3.pt` 设为默认权重。
+  - **实机复测验收（2026-12-11，V3 连续 3 局，已应用户要求入库 `outputs/sessions/session_20261211_081*.jsonl`）**：3 局稳态段 `err50/90/max` 为 **`13.9~14.6 / 26.0~28.5 / 40.6~53.6 px`**（`≤30px 91.7%~96.6%`，`≤50px 99.7%~100.0%`）、**`cur_rev` 从 `16.4%~17.9%` 降至 `0.6%~1.6%`**、`drf95 3.5~3.7 px`、`gx/gy` 稳锁 `[0.89, 1.06]`、`est_latency_ms` 自动收敛至 `113~120 ms`、`target_noise_px p50=2.71~2.94`，丝滑度与精度均优于 D-060。
+  - **接手第一步**：等用户确认是否将 `models/lie_yolo11n_temporal_v3.pt` 替换为默认主力权重 `models/lie_yolo11n_temporal.pt`，或基于这 3 局日志做进一步细调。
 - **上轮（2026-12-10，D-064）：移除 `abcurves` 与 `damped` 本地模式 + 采满 3,000 张 HTML 合成样本合流训出 `models/lie_yolo11n_temporal_v3.pt` + 建成 HTML 1~5 档 70 图形自动化靶场 `tools/eval_html_sim_range.py`，全量单测 397/397 全绿。**
   - **本地模式清理**：删除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 与对应 UI/配置键，本地拟人仅保留 `bezier`，全量单测不再受缺 `numba` 阻塞（**397/397 全绿**）。
   - **v2 vs v3 核心对照（均未覆盖现役 `models/lie_yolo11n_temporal.pt`）**：

@@ -15,7 +15,12 @@
   - **5 局真实日志带 `±12 ms` UVC 抖动回放（D-063 → D-065）**：`V3/224435` `eJit 4.90→2.34 px (-52%)`、`eRev 11.5%→1.9%`、`cRev 9.0%→2.0%`、`max 78.0→63.3 px`、`gx [0.68,1.38]→[0.95,1.03]`；`V2/224706` `eJit 4.54→2.18 px (-52%)`、`eRev 11.0%→1.5%`、`cRev 7.3%→0.9%`、`max 55.9→39.9 px`、`gx [0.70,1.17]→[0.95,1.03]`；极端 27 组压测（最高 `±24 ms` UVC 抖动 + `1.2 px` 模板噪声）全程零增益暴跳（`gx ∈ [0.87, 1.08]`、`cRev 0.1%~1.6%`）。
   - **7 项纯伺服基准（`L=100ms, --no-human`）全部达标且多项更优**：`step overshoot=0.0%`、`ramp 3.09px / +13.4ms`、`sinusoid 11.33px / p90=19.58 / +10.1ms`、`circle 4.00px / +1.5ms`、`random 16.79px / p90=18.60 / +9.8ms`、`gain_mismatch p1=[0.27,0.53]s / p2=[0.33,0.20]s / Drift95=3.48px`、`latency_mismatch radial=+6.02px / Drift95=2.50px / Rev=0.00%`。
   - **全量回归**：`python -m unittest discover -s tests` → **398/398 全绿（32.3s，含新增 D-065 UVC/噪声回归单测）**。
-- **待确认**：重启 `启动网页端.cmd` 在真实双机硬件上复测 V3 与 V2 丝滑度，并确认是否将 V3 设为默认权重。
+  - **实机复测验收（2026-12-11，V3 `lie_yolo11n_temporal_v3.pt` 连续 3 局，已应用户要求特例入库 `outputs/sessions/session_20261211_081*.jsonl`）**：
+    - 第 1 局（`081033_1`）：`conf=0.87`、`err50/90/max=13.9/26.0/40.6 px`（`≤30px 96.6%` / `≤50px 100.0%`）、**`cur_rev=0.6%`**、`drf50/95=1.2/3.5 px`、`gx=[0.96,1.06]`、`gy=[0.94,1.01]`、`est_latency_ms→113.0`、`target_noise_px p50=2.85`；
+    - 第 2 局（`081103_2`）：`conf=0.84`、`err50/90/max=14.6/28.5/53.6 px`（`≤30px 91.7%` / `≤50px 99.7%`）、**`cur_rev=1.6%`**、`drf50/95=1.1/3.5 px`、`gx=[0.94,1.03]`、`gy=[0.95,1.05]`、`est_latency_ms→114.5`；
+    - 第 3 局（`081147_3`）：`conf=0.88`、`err50/90/max=13.9/27.1/42.4 px`（`≤30px 93.3%` / `≤50px 100.0%`）、**`cur_rev=0.8%`**、`drf50/95=1.1/3.7 px`、`gx=[0.89,1.04]`、`gy=[0.94,1.04]`、`est_latency_ms→120.0`。
+    - 对比 D-063 实机 `cur_rev 16.4%~17.9%` 与 `gx [0.56,1.52]` 实现全面根治，各项稳态指标均已优于 D-060。
+- **待确认**：是否将表现稳定的 `models/lie_yolo11n_temporal_v3.pt` 设为默认主力权重（替换 `models/lie_yolo11n_temporal.pt`）。
 
 ### 上轮：移除 `abcurves` / `damped` 模式 + 3,000 张 HTML 合成合流训练 v3 候选模型 + HTML 自动化靶场评测（D-064，2026-12-10）
 - **移除 `abcurves` 与 `damped` 本地模式**：删除 `ABCurvesMotion`、`HumanizedMotion`、`third_party/ABCurves`、`requirements-abcurves.txt` 及相关 Web UI 控件与配置键；`tools/input_controller.py` / `tools/motion_backends.py` / `tools/web_gui_server.py` / `tools/compare_motion_modes.py` 精简为仅保留 `bezier` 拟人后端（关闭拟人仍走即时跟随，双机远程模式完全不受影响）。
