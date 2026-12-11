@@ -3,7 +3,21 @@
 最后更新：2026-12-10
 
 ## 已完成
-### 本次：根治双机实机高频抖动（抗 UVC 抖动 RLS 增益 + 在线目标噪声自适应滤波与二阶加速度门控，D-065，2026-12-10）
+### 本次：双机连续跟靶三项拟人化增强 + 连续跟随签名评测 + 默认视觉权重切至 v3（D-066，2026-12-11）
+- **三项拟人化增强（`tools/remote_override.py`，全部受 `human_pursuit_enabled` 控制，零改动 D-065 主干）**：
+  1. **安全区轻量微停顿**：`core_dist ≤ 24 px`、非急折返、非远距赶路且 `t_spd ≤ 280 px/s` 时按泊松速率（`0.40 Hz / 40~80 ms`，冷却 `0.95~1.80 s`）触发短停顿并维护 `_est_history` 保 Smith 同步；一旦 `core_dist > 28 px`、急折返或目标高速逃逸立即打断恢复追靶。
+  2. **远距赶路（`dist > 70 px`）钟形起步缓冲与单次受控小过冲**：余弦 S 曲线 `95 ms` 起步速度/增益斜坡（`0.22× → 1.00×`），避免阶跃第一帧顶满 `max_speed_px_s`；高速逼近（`peak_spd ≥ 260 px/s`）进圈（`≤22 px`）后允许 1 次 `~6.5 px`（上限 `12 px`，冷却 `0.65 s`）受控小过冲再柔和回拉收敛。
+  3. **输出层速度耦合生理微抖**：`4.4 Hz` 连续平滑相位 + 慢变包络与斜向角叠加在最终微步输出（`ratio=0.022`，不回写 `_est_vel`），低速（`≤95 px/s`）、进 `_in_hold` 或靠近 `settle_px` 严格归零。
+- **配置与默认权重同步**：
+  - `web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py` 与 `tools/bench_visual_servo.py` 同步新增 7 个 `remote_human_*` 配置项（缺失时兼容回退 `mouse_pause_*`）；
+  - 默认视觉权重切换至 v3（`models/lie_yolo11n_temporal_v3.pt`）：更新 `启动网页端.cmd`、`tracker/temporal_yolo_tracker.py`（`DEFAULT_TEMPORAL_WEIGHTS`）与 `tools/local_model.py`（保留磁盘上 `lie_yolo11n_temporal.pt` / `v2` 备份与缺省回退）。
+- **连续跟随签名评测与对比（`tools/bench_visual_servo.py` 接入 `tools/human_profile.py::follow_signature()`）**：
+  - **纯伺服 `--no-human`（`L=100ms`）**：7 项基准与 D-065 **逐位零回退**（`step 54.87 / 0.0%`、`ramp 3.09 / +13.4ms`、`sinusoid 11.33 / +10.1ms`、`circle 4.00 / +1.5ms`、`random 16.79 / +9.8ms`、`gain_mismatch Drift95=3.48`、`latency_mismatch Drift95=2.50`）；
+  - **拟人模式（默认 `L=100ms`）**：`step overshoot=3.4% / settle=455.5ms`；动态场景 `≤30px` 命中率 `ramp 100.0% / sinusoid 96.5% / circle 100.0% / random 92.7% / gain_mismatch 95.1% / latency_mismatch 100.0%`、`Rev% 0.00%~1.45%`；22s 实机轨迹回放（`081033_1`）`≤30px=99.8%`、`Rev%=1.77%`（低于纯伺服 `1.90%`）、触发 `6` 次安全区微停顿、`gap50/90/99=10.0/12.0/31.0ms`、`pause=0.72/s (52.0ms, 5.1%)`、`jit=0.28px`。
+- **单测与全量回归**：新增 4 项专项单测（微停顿门控/打断、远距钟形起步与受控小过冲、速度耦合微抖低速/滞回带归零、连续跟随签名与 `--no-human` 对比），`test_remote_override + test_bench_visual_servo + test_temporal_yolo_tracker` **67/67 全绿**，全量 `python -m unittest discover -s tests` → **402/402 全绿（43.7s）**。
+- **待确认**：重启 `启动网页端.cmd`（现已自动加载 v3 权重）在真实双机硬件上体验新拟人手感。
+
+### 上轮：根治双机实机高频抖动（抗 UVC 抖动 RLS 增益 + 在线目标噪声自适应滤波与二阶加速度门控，D-065，2026-12-10）
 - **根因定位（对比 4 局新实机日志 V3 `224435/224504`、V2 `224706/224735` 与平滑基准 D-060 `140431/140512` 稳态段）**：证实 V3 与 V2 同现抖动均来自 **D-063 控制环的两处实机退化，而非模型本身**（事实上 V3 实机 `conf 0.81/0.81, max 66~73px` 较 V2 第 2 局 `conf 0.61, max 226.6px` 更稳）：
   1. **RLS 增益抽风**：D-063 短窗口（`dt≥48ms, |dc|≥8, r_eff=3.5`）且无符号连错计数在 60 fps UVC `±12~16 ms` 帧到达抖动下触发每局 **`235~279` 次增益跳变**，`gain` 在 **`[0.56, 1.52]`** 剧烈震荡（单跳高达 `0.51~0.68`），同步触发在途重投影瞬移 `_est_pos`，`drf95` 由 `4.3` 恶化至 `7.2~10.1 px`（对比 D-060 `gx=[1.02,1.14]`、仅 18 次更新、单跳 `≤0.021`）。
   2. **二阶加速度前馈与高带宽放大实机 YOLO 框抖动**：`target_smooth_s=22 ms` 在 36 FPS 下 `α=1-θ²=0.92` 几乎透传全部框抖动，叠加 `raw_ax=(new_vx-vx)/dt` 二阶微分注入高频速度噪声，导致即便是干净局 `224706`（`tp_jit=1.96 px`），光标方向反向率仍由 D-060 的 **`4.5%` 飙升至 `16.4%`（3.6×）**。

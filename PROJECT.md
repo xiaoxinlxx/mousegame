@@ -53,6 +53,10 @@
 - 双机实机抖动根因修复与抗 UVC 抖动 / 噪声自适应伺服升级（D-065，tracking-only）：
   - 基于 4 局新实机日志（V3 × 2 + V2 × 2）与 D-060 日志深度归因，证实两模型同现抖动均来自 D-063 控制环的两处实机退化：① 短窗口 RLS（`dt ≥ 48 ms`、`r_eff=3.5`、无符号连错计数）在实机 60 fps UVC `±12~16 ms` 帧到达抖动下引发每局 ~270 次增益抽风（`gain` 在 `[0.56, 1.52]` 暴跳、单跳达 `0.67`）；② 临界阻尼 `tau=22 ms` 叠加二阶加速度前馈 `sax/say` 将实机 36 FPS YOLO `±2~3 px` 框抖动放大透传至 100 Hz 鼠标输出（方向反向率由 D-060 的 `4.5%` 升至 `16.4%~17.9%`）。
   - 改造 `tools/remote_override.py` 与 `tools/web_gui_server.py`：① RLS 增益估计改为稳态长窗口（`dt ≥ 145 ms, |dc| ≥ 12`）、速度相关时序抖动方差 `sigma_px = 3.5 + 0.018*v_obs`、带符号连续同向 + Smith 漂移一致性门控（仅确认真增益阶跃时加速收敛）；② `submit_target` 新增二阶差分在线目标噪声底估计 `_target_noise_px`，干净轨迹保留满带宽二阶前馈，实机 YOLO 框抖动时自动门控衰减二阶加速度项并平滑放大滤波/手腕惯性时间常数；③ 在线延迟估计增加增益大跳变期保护与单步 `≤12 ms` 限幅；④ 会话遥测 `motion_params` 新增 `est_latency_ms` 与 `target_noise_px`；`tests/test_bench_visual_servo.py` 新增 UVC 抖动免疫与噪声目标平滑回归单测。
+- 双机连续跟靶拟人化完善、连续跟随签名评测与默认视觉权重切换 v3（D-066，tracking-only）：
+  - 在不改动 D-065 `submit_target()` / `_update_gain_rls_locked()` / Smith 预估器主干、且保持 `--no-human` 7 项基准零回退前提下，于 `tools/remote_override.py` 新增三项受 `human_pursuit_enabled` 严格门控的拟人机制：① 安全区轻量微停顿（`core_dist ≤ 24 px`、非急折返且目标非高速逃逸时按 `0.40 Hz / 40~80 ms` 触发并附带冷却，误差扩大或急折返即刻打断）；② 远距赶路（`dist > 70 px`）钟形起步缓冲（`95 ms` 余弦 S 曲线）与高速逼近末段单次受控小过冲（`~6.5 px`，回拉收敛且带冷却防震荡）；③ 仅作用于输出层的速度耦合生理微抖（`4.4 Hz` 慢变垂直/斜向平滑相位，低速 `≤95 px/s`、进 `_in_hold` 或靠近 `settle_px` 严格归零）。同步新增 7 个 `remote_human_*` 默认配置至 `web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py` 与 `tools/bench_visual_servo.py`。
+  - 在 `tools/bench_visual_servo.py` 接入 `tools/human_profile.py::follow_signature()` 与 `<=30px` 命中率统计，支持 `--compare-human` 并排对照纯伺服与拟人模式，并在 `tests/test_remote_override.py` 与 `tests/test_bench_visual_servo.py` 补全专项单测。
+  - 将默认视觉模型权重切至 v3（`models/lie_yolo11n_temporal_v3.pt`，保留 `lie_yolo11n_temporal.pt` / `v2` 备份与回退）：同步更新 `启动网页端.cmd`、`tracker/temporal_yolo_tracker.py`（`DEFAULT_TEMPORAL_WEIGHTS`）与 `tools/local_model.py`。
 
 ## 验收标准
 ### 已明确

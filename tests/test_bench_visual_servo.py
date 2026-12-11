@@ -12,10 +12,12 @@ from tools.bench_visual_servo import (
     DEFAULT_SCENARIOS,
     DelayedCursorPlant,
     build_scenario,
+    cursor_series_to_events,
     estimate_phase_lag_ms,
     estimate_sinusoid_quadrature,
     load_remote_params_from_settings,
     run_scenario,
+    summarize_follow_signatures,
 )
 
 
@@ -302,6 +304,74 @@ class VisualServoAcceptanceTests(unittest.TestCase):
                     revs += 1
         rev_pct = (100.0 * revs / mov) if mov else 0.0
         self.assertLessEqual(rev_pct, 5.0, f"噪声目标下光标反向折返率过高: {rev_pct:.1f}%")
+
+    def test_follow_signature_and_human_vs_pure_comparison(self):
+        """D-066：bench_visual_servo 接入 human_profile 连续跟随签名，拟人模式保持高 <=30px 命中与低反转率。"""
+        import json
+        import tempfile
+        from pathlib import Path
+
+        # 1) 配置加载兼容新 remote_human_* 字段及旧 mouse_pause_* 回退
+        loaded = load_remote_params_from_settings()
+        for key in (
+            "human_pause_enabled",
+            "human_pause_rate_hz",
+            "human_pause_ms",
+            "human_pause_max_err_px",
+            "human_startup_ramp_s",
+            "human_overshoot_px",
+            "human_tremor_ratio",
+        ):
+            self.assertIn(key, loaded, f"web_settings.json 映射缺少 {key}")
+
+        with tempfile.TemporaryDirectory() as td:
+            legacy_cfg = Path(td) / "legacy.json"
+            legacy_cfg.write_text(
+                json.dumps({"mouse_pause_enabled": True, "mouse_pause_rate_hz": 0.5, "mouse_pause_ms": 62.0}),
+                encoding="utf-8",
+            )
+            fb = load_remote_params_from_settings(legacy_cfg)
+            self.assertTrue(fb["human_pause_enabled"])
+            self.assertEqual(fb["human_pause_rate_hz"], 0.5)
+            self.assertEqual(fb["human_pause_ms"], 62.0)
+
+        # 2) 同条件对比纯伺服 (--no-human) 与默认拟人模式
+        pure_kw = self._pure_params()
+        human_kw = load_remote_params_from_settings()
+        human_kw["hardware_latency_s"] = 0.100
+        human_kw["settle_delay_s"] = 0.100
+        human_kw["human_pursuit_enabled"] = True
+
+        pure_res = []
+        human_res = []
+        for sc_name in ("ramp", "sinusoid", "circle", "random"):
+            sc = build_scenario(sc_name, 0.100)
+            rp = run_scenario(sc, ctrl_kwargs=pure_kw, default_latency_s=0.100, seed=2026)
+            rh = run_scenario(sc, ctrl_kwargs=human_kw, default_latency_s=0.100, seed=2026)
+            pure_res.append(rp)
+            human_res.append(rh)
+
+            # 两个模式都产出完整的 follow_signature 与 <=30px 命中率
+            for res in (rp, rh):
+                self.assertIn("le30_pct", res)
+                sig = res.get("follow_signature") or {}
+                for sk in ("rate_hz", "gap_ms", "step_px", "micro_pause", "scale_40ms", "jitter_px"):
+                    self.assertIn(sk, sig, f"{sc_name} 缺少签名字段 {sk}")
+
+        # 拟人模式在动态场景保持高命中率且不抬高稳态方向反转率
+        h_sum = summarize_follow_signatures(human_res)
+        p_sum = summarize_follow_signatures(pure_res)
+        self.assertGreaterEqual(h_sum["le30_pct_mean"], 94.0, f"拟人动态场景 <=30px 偏低: {h_sum}")
+        self.assertLessEqual(h_sum["rev_rate_pct_mean"], 1.5, f"拟人动态场景反转率偏高: {h_sum}")
+        # 发包间隔分布 p90 应脱离纯伺服的固定 10.0ms 等间隔节律
+        self.assertGreater(h_sum["gap_p90_ms_mean"], p_sum["gap_p90_ms_mean"])
+
+        # 3) 事件抽样辅助函数在光标静止时不产生虚假事件
+        ts = np.arange(0.0, 0.1, 0.001)
+        pts = np.zeros((len(ts), 2), dtype=np.float64)
+        pts[50:, 0] = 3.0
+        evs = cursor_series_to_events(ts, pts)
+        self.assertEqual(len(evs), 2)
 
 
 if __name__ == "__main__":

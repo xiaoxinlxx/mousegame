@@ -735,6 +735,33 @@ class GlobalWebEngine:
             human_aim_drift_px=float(self.settings_manager.get("remote_human_aim_drift_px", 5.0)),
             human_reversal_lag_s=float(self.settings_manager.get("remote_human_reversal_lag_s", 0.055)),
             human_cadence_jitter=float(self.settings_manager.get("remote_human_cadence_jitter", 0.16)),
+            human_pause_enabled=bool(
+                self.settings_manager.get(
+                    "remote_human_pause_enabled",
+                    self.settings_manager.get("mouse_pause_enabled", True),
+                )
+            ),
+            human_pause_rate_hz=float(
+                self.settings_manager.get(
+                    "remote_human_pause_rate_hz",
+                    self.settings_manager.get("mouse_pause_rate_hz", 0.40),
+                )
+            ),
+            human_pause_ms=float(
+                self.settings_manager.get(
+                    "remote_human_pause_ms",
+                    self.settings_manager.get("mouse_pause_ms", 55.0),
+                )
+            ),
+            human_pause_max_err_px=float(
+                self.settings_manager.get(
+                    "remote_human_pause_max_err_px",
+                    self.settings_manager.get("mouse_pause_max_err_px", 24.0),
+                )
+            ),
+            human_startup_ramp_s=float(self.settings_manager.get("remote_human_startup_ramp_s", 0.095)),
+            human_overshoot_px=float(self.settings_manager.get("remote_human_overshoot_px", 6.5)),
+            human_tremor_ratio=float(self.settings_manager.get("remote_human_tremor_ratio", 0.022)),
         )
         self.remote_error = None
         tpl_info = f"{len(templates)}张 {[tuple(t.shape) for t in templates]}" if templates else "None"
@@ -1192,6 +1219,7 @@ class GlobalWebEngine:
                             "human_pursuit": _rst.get("human_pursuit_enabled"),
                             "aim_drift_px": _rst.get("aim_drift_px"),
                             "in_reversal_lag": _rst.get("in_reversal_lag"),
+                            "in_human_pause": _rst.get("in_human_pause"),
                             "pulse_gain": _rst.get("pulse_gain"),
                         }
                     # LIE_TRACK_PROFILE=1 时把逐阶段耗时带进会话日志，便于离线归因

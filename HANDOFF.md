@@ -1,6 +1,6 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-11（D-065 实机复测验收）
+最后更新：2026-12-11（D-066）
 
 > **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
 
@@ -21,7 +21,11 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-10，D-065）：深度剖析 4 局新实机日志（V3 × 2 + V2 × 2）定位并根治“较 D-060 明显发抖”问题，完成抗 UVC 抖动分轴 RLS 与在线目标噪声自适应伺服升级，398/398 全量单测与 7 项纯伺服基准全绿。**
+- **本轮（2026-12-11，D-066）：在零改动 D-065 主干前提下补全双机连续跟靶三项拟人特征（安全区轻量微停顿、远距钟形起步缓冲与单次受控小过冲、输出层速度耦合生理微抖），于 `tools/bench_visual_servo.py` 接入 `human_profile.follow_signature()` 连续跟随签名评测，并将默认视觉权重切换至 v3（`models/lie_yolo11n_temporal_v3.pt`），全量单测 402/402 全绿。**
+  - **改动范围**：`tools/remote_override.py`、`tools/bench_visual_servo.py`、`web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py`、`启动网页端.cmd`、`tracker/temporal_yolo_tracker.py`、`tools/local_model.py`、`tests/test_remote_override.py`、`tests/test_bench_visual_servo.py`。
+  - **关键验收**：`--no-human` 7 项基准与 D-065 逐位零回退；默认拟人模式 `step overshoot=3.4%`、动态 6 场景 `≤30px` 命中率 `92.7%~100.0%`、`Rev% 0.00%~1.45%`；22s 实机轨迹回放（`081033_1`）`≤30px=99.8%`、`Rev%=1.77%`、`pauses=6`、`gap50/90/99=10.0/12.0/31.0ms`、`jit=0.28px`；默认模型已验证解析到 `models/lie_yolo11n_temporal_v3.pt`（保留 v2 磁盘备份）；全量单测 **402/402 全绿（43.7s）**。
+  - **接手第一步**：重启 `启动网页端.cmd`（无需再手动选模型，自动加载 v3）在真实双机硬件上跑 1~2 局验证 D-066 拟人手感（微停顿、远距起步/轻过冲与微抖），如有偏好可微调 `web_settings.json` 中的 `remote_human_*` 参数。
+- **上轮（2026-12-10，D-065）：深度剖析 4 局新实机日志（V3 × 2 + V2 × 2）定位并根治“较 D-060 明显发抖”问题，完成抗 UVC 抖动分轴 RLS 与在线目标噪声自适应伺服升级，398/398 全量单测与 7 项纯伺服基准全绿。**
   - **核心归因**：抖动并非模型退化（同条件 V3 实机 `conf 0.81/0.81, max 66~73px` 反而比 V2 第 2 局 `conf 0.61, max 226.6px` 更稳），而是 D-063 控制环两处实机退化叠加：① 短窗口 RLS（`dt≥48ms, r_eff=3.5` + 无符号连错）在 60 fps UVC `±12~16ms` 帧到达抖动下每局触发 ~270 次增益暴跳（`gx/gy ∈ [0.56, 1.52]`、单跳 `0.67`）；② 临界阻尼 `tau=22ms` + 二阶加速度前馈 `sax/say` 放大实机 36 FPS YOLO 框抖动（`cur_rev` 从 D-060 的 `4.5%` 飙至 `16.4%~17.9%`）。
   - **改动范围**：`tools/remote_override.py`（稳态长窗 `≥145ms` + 速度相关方差 + 带符号同向 Smith 漂移一致阶跃确认的 RLS；二阶差分在线噪声底 `_target_noise_px` 驱动二阶加速度衰减与滤波/惯性自适应；延迟估计大跳变保护与 `≤12ms` 单步限幅）、`tools/web_gui_server.py`（`motion_params` 补录 `est_latency_ms` / `target_noise_px`）、`tests/test_bench_visual_servo.py`（新增 UVC 抖动免疫与噪声目标平滑回归单测）。
   - **实测/回放结果**：5 局真实目标流带 `±12ms` UVC 抖动回放中，`V3/224435` `eJit 4.90→2.34px`、`cRev 9.0%→2.0%`、`gx [0.68,1.38]→[0.95,1.03]`；`V2/224706` `eJit 4.54→2.18px`、`cRev 7.3%→0.9%`、`gx [0.70,1.17]→[0.95,1.03]`；27 组最高 `±24ms` 极端压测零增益暴跳；7 项纯伺服基准全部通过（`gain_mismatch Drift95=3.48px`、`latency_mismatch Drift95=2.50px`）；全量单测 **398/398 全绿（32.3s）**。

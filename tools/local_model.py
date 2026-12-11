@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 import numpy as np
 from tracker.yolo_tracker import YoloConfig, YoloShapeDetector, DEFAULT_WEIGHTS
+from tracker.temporal_yolo_tracker import DEFAULT_TEMPORAL_WEIGHTS
 from tools.public_paths import display_path, public_load_error
 
 
@@ -29,7 +30,8 @@ class LocalModelSelection:
     def __init__(self):
         self.lock=threading.Lock()
         self.config=YoloConfig.from_env()
-        self.default_path=Path(self.config.weights or DEFAULT_WEIGHTS).expanduser()
+        fallback_default=DEFAULT_TEMPORAL_WEIGHTS if DEFAULT_TEMPORAL_WEIGHTS.is_file() else DEFAULT_WEIGHTS
+        self.default_path=Path(self.config.weights or fallback_default).expanduser()
         if not self.default_path.is_absolute():self.default_path=DEFAULT_WEIGHTS.parents[1]/self.default_path
         self.default_path=self.default_path.resolve()
         self.detector=None

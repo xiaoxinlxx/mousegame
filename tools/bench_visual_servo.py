@@ -45,6 +45,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.human_profile import follow_signature
 from tools.remote_override import RemoteOverrideController
 
 DEFAULT_SCENARIOS = (
@@ -185,6 +186,70 @@ def compute_reversal_rate(cursors: np.ndarray, min_step_px: float = 1.5) -> floa
     dots = np.sum(valid[:-1] * valid[1:], axis=1)
     revs = int(np.sum(dots < 0.0))
     return 100.0 * revs / (len(valid) - 1)
+
+
+def cursor_series_to_events(
+    times: np.ndarray,
+    cursors: np.ndarray,
+    *,
+    min_move_px: float = 0.5,
+) -> list[tuple[float, float, float, str]]:
+    """将等间隔光标序列还原为『位置确实变化才记一条』的事件流，与 human_profile.follow_signature 口径一致。"""
+    n = len(times)
+    if n == 0:
+        return []
+    t0 = float(times[0])
+    lx = float(cursors[0, 0])
+    ly = float(cursors[0, 1])
+    events: list[tuple[float, float, float, str]] = [(0.0, lx, ly, "move")]
+    thr2 = float(min_move_px) * float(min_move_px)
+    for i in range(1, n):
+        cx = float(cursors[i, 0])
+        cy = float(cursors[i, 1])
+        dx = cx - lx
+        dy = cy - ly
+        if (dx * dx + dy * dy) >= thr2:
+            events.append((float(times[i]) - t0, cx, cy, "move"))
+            lx, ly = cx, cy
+    return events
+
+
+def summarize_follow_signatures(
+    results: list[dict],
+    dynamic_scenarios: tuple[str, ...] = ("ramp", "sinusoid", "circle", "random"),
+) -> dict:
+    """汇总连续跟随场景的 human_profile 签名与 <=30px 命中率。"""
+    chosen = [r for r in results if r.get("scenario") in dynamic_scenarios and r.get("follow_signature")]
+    if not chosen:
+        chosen = [r for r in results if r.get("follow_signature")]
+    if not chosen:
+        return {}
+
+    def _mean(vals: list[float | None], digits: int = 2) -> float | None:
+        clean = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+        return round(sum(clean) / len(clean), digits) if clean else None
+
+    sigs = [r["follow_signature"] for r in chosen]
+    return {
+        "scenarios": [r["scenario"] for r in chosen],
+        "rmse_px_mean": _mean([r.get("rmse_px") for r in chosen], 2),
+        "p90_px_mean": _mean([r.get("p90_px") for r in chosen], 2),
+        "le30_pct_mean": _mean([r.get("le30_pct") for r in chosen], 1),
+        "phase_lag_ms_mean": _mean([r.get("phase_lag_ms") for r in chosen], 1),
+        "rev_rate_pct_mean": _mean([r.get("reversal_rate_pct") for r in chosen], 2),
+        "rate_hz_mean": _mean([s.get("rate_hz") for s in sigs], 1),
+        "gap_p50_ms_mean": _mean([(s.get("gap_ms") or {}).get("p50") for s in sigs], 1),
+        "gap_p90_ms_mean": _mean([(s.get("gap_ms") or {}).get("p90") for s in sigs], 1),
+        "gap_p99_ms_mean": _mean([(s.get("gap_ms") or {}).get("p99") for s in sigs], 1),
+        "step_p50_px_mean": _mean([(s.get("step_px") or {}).get("p50") for s in sigs], 2),
+        "step_p90_px_mean": _mean([(s.get("step_px") or {}).get("p90") for s in sigs], 2),
+        "micro_pause_per_s_mean": _mean([(s.get("micro_pause") or {}).get("per_s") for s in sigs], 2),
+        "micro_pause_p50_ms_mean": _mean([(s.get("micro_pause") or {}).get("p50_ms") for s in sigs], 1),
+        "micro_pause_share_mean": _mean([(s.get("micro_pause") or {}).get("share") for s in sigs], 3),
+        "dv_over_v_p50_mean": _mean([(s.get("scale_40ms") or {}).get("dv_over_v_p50") for s in sigs], 3),
+        "turn_gt45_share_mean": _mean([(s.get("scale_40ms") or {}).get("turn_gt45_share") for s in sigs], 3),
+        "jitter_px_mean": _mean([s.get("jitter_px") for s in sigs], 2),
+    }
 
 
 # ------------------------------------------------------------------ 确定性延迟植物与虚拟帧源
@@ -532,8 +597,26 @@ def load_remote_params_from_settings(settings_path: Path | None = None) -> dict:
         "remote_human_aim_drift_px": "human_aim_drift_px",
         "remote_human_reversal_lag_s": "human_reversal_lag_s",
         "remote_human_cadence_jitter": "human_cadence_jitter",
+        "remote_human_pause_enabled": "human_pause_enabled",
+        "remote_human_pause_rate_hz": "human_pause_rate_hz",
+        "remote_human_pause_ms": "human_pause_ms",
+        "remote_human_pause_max_err_px": "human_pause_max_err_px",
+        "remote_human_startup_ramp_s": "human_startup_ramp_s",
+        "remote_human_overshoot_px": "human_overshoot_px",
+        "remote_human_tremor_ratio": "human_tremor_ratio",
     }
-    return {dst: data[src] for src, dst in mapping.items() if src in data}
+    params = {dst: data[src] for src, dst in mapping.items() if src in data}
+    # 兼容仅配置了 mouse_pause_* 而未单独写 remote_human_pause_* 的旧 web_settings.json
+    pause_fallback = {
+        "mouse_pause_enabled": "human_pause_enabled",
+        "mouse_pause_rate_hz": "human_pause_rate_hz",
+        "mouse_pause_ms": "human_pause_ms",
+        "mouse_pause_max_err_px": "human_pause_max_err_px",
+    }
+    for src, dst in pause_fallback.items():
+        if dst not in params and src in data:
+            params[dst] = data[src]
+    return params
 
 
 # ------------------------------------------------------------------ 核心仿真与指标计算
@@ -714,6 +797,8 @@ def run_scenario(
     # 100 Hz 下采样计算方向反转率（避免 1 ms 零步干扰）
     ey_100hz = ey[::10]
     rev_rate = compute_reversal_rate(ey_100hz, min_step_px=1.5)
+    le30_pct = 100.0 * sum(1 for e in errs if e <= 30.0) / len(errs) if errs else 0.0
+    sig = follow_signature(cursor_series_to_events(et, ey))
 
     out: dict = {
         "scenario": spec.name,
@@ -727,14 +812,17 @@ def run_scenario(
         "p50_px": round(percentile(errs, 0.50), 2),
         "p90_px": round(percentile(errs, 0.90), 2),
         "max_px": round(max(errs), 2),
+        "le30_pct": round(le30_pct, 1),
         "phase_lag_ms": round(lag_ms, 1) if math.isfinite(lag_ms) else None,
         "rmse_aligned_px": round(rmse_aligned, 2) if math.isfinite(rmse_aligned) else None,
         "smith_drift_p50_px": round(percentile(drifts, 0.50), 2) if drifts else None,
         "smith_drift_p95_px": round(percentile(drifts, 0.95), 2) if drifts else None,
         "reversal_rate_pct": round(rev_rate, 2),
         "max_step_cnt": max(sent_counts) if sent_counts else 0,
+        "human_pause_count": int(ctrl._pause_count),
         "final_gain": [round(ctrl._gain_x, 3), round(ctrl._gain_y, 3)],
         "final_est_latency_ms": round(ctrl._est_latency_s * 1000.0, 1),
+        "follow_signature": sig,
     }
 
     # 场景专项指标
@@ -1016,6 +1104,8 @@ def replay_recorded_session(
     et, er, ey = times_arr[eval_mask], targets_arr[eval_mask], cursors_arr[eval_mask]
     errs = np.linalg.norm(ey - er, axis=1).tolist()
     lag_ms, rmse_aligned = estimate_phase_lag_ms(et, er, ey, dt_s=sim_dt)
+    rev_rate = compute_reversal_rate(ey[::10], min_step_px=1.5)
+    sig = follow_signature(cursor_series_to_events(et, ey))
 
     return {
         "session_replay": os.path.basename(path),
@@ -1032,7 +1122,10 @@ def replay_recorded_session(
         "rmse_aligned_px": round(rmse_aligned, 2) if math.isfinite(rmse_aligned) else None,
         "smith_drift_p50_px": round(percentile(drifts, 0.50), 2) if drifts else None,
         "smith_drift_p95_px": round(percentile(drifts, 0.95), 2) if drifts else None,
+        "reversal_rate_pct": round(rev_rate, 2),
+        "human_pause_count": int(ctrl._pause_count),
         "final_gain": [round(ctrl._gain_x, 3), round(ctrl._gain_y, 3)],
+        "follow_signature": sig,
     }
 
 
@@ -1040,17 +1133,18 @@ def replay_recorded_session(
 def format_table(results: list[dict], title: str) -> str:
     lines = [
         f"=== {title} ===",
-        f"{'Scenario':18s} {'RMSE':>7s} {'p90':>7s} {'Max':>7s} {'Lag(ms)':>8s} {'Aligned':>8s} {'Drift95':>8s} {'Rev%':>6s} {'Gain(x,y)':>13s}",
-        "-" * 88,
+        f"{'Scenario':18s} {'RMSE':>7s} {'p90':>7s} {'Max':>7s} {'<=30%':>6s} {'Lag(ms)':>8s} {'Aligned':>8s} {'Drift95':>8s} {'Rev%':>6s} {'Gain(x,y)':>13s}",
+        "-" * 95,
     ]
     for r in results:
         lag_s = f"{r['phase_lag_ms']:+.1f}" if r.get("phase_lag_ms") is not None else "N/A"
         ali_s = f"{r['rmse_aligned_px']:.2f}" if r.get("rmse_aligned_px") is not None else "N/A"
         drf_s = f"{r['smith_drift_p95_px']:.2f}" if r.get("smith_drift_p95_px") is not None else "N/A"
+        le30_s = f"{r['le30_pct']:5.1f}%" if r.get("le30_pct") is not None else "  N/A"
         g = r.get("final_gain") or [0.0, 0.0]
         g_s = f"({g[0]:.2f},{g[1]:.2f})"
         lines.append(
-            f"{r['scenario']:18s} {r['rmse_px']:7.2f} {r['p90_px']:7.2f} {r['max_px']:7.2f} "
+            f"{r['scenario']:18s} {r['rmse_px']:7.2f} {r['p90_px']:7.2f} {r['max_px']:7.2f} {le30_s:>6s} "
             f"{lag_s:>8s} {ali_s:>8s} {drf_s:>8s} {r['reversal_rate_pct']:6.2f} {g_s:>13s}"
         )
         if "step_metrics" in r:
@@ -1083,8 +1177,48 @@ def format_table(results: list[dict], title: str) -> str:
     return "\n".join(lines)
 
 
+def format_follow_signature_table(results: list[dict], title: str) -> str:
+    """格式化 human_profile.follow_signature 连续跟随签名表（含动态场景均值）。"""
+    lines = [
+        f"\n=== {title} ===",
+        f"{'Scenario':18s} {'RateHz':>7s} {'Gap50/90/99(ms)':>17s} {'Step50/90':>11s} {'Pause(/s,ms,%)':>18s} {'40ms dv/v':>10s} {'Jit(px)':>8s}",
+        "-" * 95,
+    ]
+    for r in results:
+        sig = r.get("follow_signature") or {}
+        if not sig:
+            continue
+        gap = sig.get("gap_ms") or {}
+        stp = sig.get("step_px") or {}
+        mp = sig.get("micro_pause") or {}
+        s40 = sig.get("scale_40ms") or {}
+        gap_s = f"{gap.get('p50', 0):.1f}/{gap.get('p90', 0):.1f}/{gap.get('p99', 0):.1f}"
+        stp_s = f"{stp.get('p50', 0):.2f}/{stp.get('p90', 0):.2f}"
+        mp_s = f"{mp.get('per_s', 0):.2f}, {mp.get('p50_ms', 0):.0f}, {100.0 * (mp.get('share') or 0.0):.1f}%"
+        dvv = s40.get("dv_over_v_p50")
+        dvv_s = f"{dvv:.3f}" if dvv is not None else "N/A"
+        jit = sig.get("jitter_px")
+        jit_s = f"{jit:.2f}" if jit is not None else "N/A"
+        lines.append(
+            f"{r['scenario']:18s} {sig.get('rate_hz', 0):7.1f} {gap_s:>17s} {stp_s:>11s} {mp_s:>18s} {dvv_s:>10s} {jit_s:>8s}"
+        )
+    summary = summarize_follow_signatures(results)
+    if summary:
+        lines.append("-" * 95)
+        gap_s = f"{summary.get('gap_p50_ms_mean')}/{summary.get('gap_p90_ms_mean')}/{summary.get('gap_p99_ms_mean')}"
+        stp_s = f"{summary.get('step_p50_px_mean')}/{summary.get('step_p90_px_mean')}"
+        mp_sh = 100.0 * (summary.get("micro_pause_share_mean") or 0.0)
+        mp_s = f"{summary.get('micro_pause_per_s_mean')}, {summary.get('micro_pause_p50_ms_mean')}, {mp_sh:.1f}%"
+        dvv_s = str(summary.get("dv_over_v_p50_mean")) if summary.get("dv_over_v_p50_mean") is not None else "N/A"
+        jit_s = str(summary.get("jitter_px_mean")) if summary.get("jitter_px_mean") is not None else "N/A"
+        lines.append(
+            f"{'DYNAMIC_MEAN':18s} {summary.get('rate_hz_mean', 0):7.1f} {gap_s:>17s} {stp_s:>11s} {mp_s:>18s} {dvv_s:>10s} {jit_s:>8s}"
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="闭环视觉伺服基准评测（跟踪误差 RMSE/p90/max + 相位滞后 ms）")
+    parser = argparse.ArgumentParser(description="闭环视觉伺服基准评测（跟踪误差 RMSE/p90/max + 相位滞后 ms + 连续跟随签名）")
     parser.add_argument(
         "--scenarios",
         default=",".join(DEFAULT_SCENARIOS),
@@ -1096,6 +1230,7 @@ def main() -> None:
     parser.add_argument("--target-noise-px", type=float, default=0.0, help="目标检测高斯噪声 σ (px)")
     parser.add_argument("--obs-noise-px", type=float, default=0.0, help="光标观测高斯噪声 σ (px)")
     parser.add_argument("--no-human", action="store_true", help="关闭拟人调制（纯伺服控制环评测）")
+    parser.add_argument("--compare-human", action="store_true", help="同条件并排对比纯伺服 (--no-human) 与拟人模式")
     parser.add_argument("--settings", default=None, help="自定义 web_settings.json 路径")
     parser.add_argument("--session", action="append", default=[], help="直接评测已有实机 session_*.jsonl")
     parser.add_argument("--replay-session", action="append", default=[], help="用实机目标轨迹做闭环延迟回放")
@@ -1107,7 +1242,7 @@ def main() -> None:
     latency_s = args.latency_ms / 1000.0
     ctrl_kwargs["hardware_latency_s"] = latency_s
     ctrl_kwargs["settle_delay_s"] = latency_s
-    if args.no_human:
+    if args.no_human and not args.compare_human:
         ctrl_kwargs["human_pursuit_enabled"] = False
         ctrl_kwargs["arc_max_ratio"] = 0.0
 
@@ -1119,35 +1254,76 @@ def main() -> None:
             "target_noise_px": args.target_noise_px,
             "obs_noise_px": args.obs_noise_px,
             "no_human": args.no_human,
+            "compare_human": args.compare_human,
             "controller_params": ctrl_kwargs,
         },
         "benchmarks": [],
+        "follow_signature_summary": {},
         "sessions": [],
         "session_replays": [],
     }
 
-    if args.scenarios.strip() and args.scenarios.strip().lower() != "none":
-        names = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    def _run_suite(names: list[str], kw: dict) -> list[dict]:
+        out_list: list[dict] = []
         for name in names:
             spec = build_scenario(name, latency_s)
-            res = run_scenario(
-                spec,
-                ctrl_kwargs=ctrl_kwargs,
-                default_latency_s=latency_s,
-                infer_delay_s=args.infer_delay_ms / 1000.0,
-                target_hz=args.target_hz,
-                target_noise_px=args.target_noise_px,
-                obs_noise_px=args.obs_noise_px,
-                seed=args.seed,
+            out_list.append(
+                run_scenario(
+                    spec,
+                    ctrl_kwargs=kw,
+                    default_latency_s=latency_s,
+                    infer_delay_s=args.infer_delay_ms / 1000.0,
+                    target_hz=args.target_hz,
+                    target_noise_px=args.target_noise_px,
+                    obs_noise_px=args.obs_noise_px,
+                    seed=args.seed,
+                )
             )
-            report["benchmarks"].append(res)
-        mode_tag = "Pure Servo (no-human)" if args.no_human else "Default D-061 (with human pursuit)"
-        print(
-            format_table(
-                report["benchmarks"],
-                f"Visual Servo Baseline | {mode_tag} | L={args.latency_ms:.0f}ms + infer={args.infer_delay_ms:.0f}ms",
+        return out_list
+
+    if args.scenarios.strip() and args.scenarios.strip().lower() != "none":
+        names = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+        if args.compare_human:
+            pure_kw = dict(ctrl_kwargs)
+            pure_kw["human_pursuit_enabled"] = False
+            pure_kw["arc_max_ratio"] = 0.0
+            human_kw = dict(ctrl_kwargs)
+            human_kw["human_pursuit_enabled"] = True
+
+            pure_res = _run_suite(names, pure_kw)
+            human_res = _run_suite(names, human_kw)
+            report["benchmarks"] = human_res
+            report["benchmarks_pure"] = pure_res
+            report["follow_signature_summary"] = {
+                "pure_servo": summarize_follow_signatures(pure_res),
+                "human_pursuit": summarize_follow_signatures(human_res),
+            }
+            print(
+                format_table(
+                    pure_res,
+                    f"Visual Servo | Pure Servo (--no-human) | L={args.latency_ms:.0f}ms + infer={args.infer_delay_ms:.0f}ms",
+                )
             )
-        )
+            print(format_follow_signature_table(pure_res, "Follow Signature | Pure Servo (--no-human)"))
+            print()
+            print(
+                format_table(
+                    human_res,
+                    f"Visual Servo | D-066 Human Pursuit | L={args.latency_ms:.0f}ms + infer={args.infer_delay_ms:.0f}ms",
+                )
+            )
+            print(format_follow_signature_table(human_res, "Follow Signature | D-066 Human Pursuit"))
+        else:
+            report["benchmarks"] = _run_suite(names, ctrl_kwargs)
+            report["follow_signature_summary"] = summarize_follow_signatures(report["benchmarks"])
+            mode_tag = "Pure Servo (no-human)" if args.no_human else "Default D-066 (with human pursuit)"
+            print(
+                format_table(
+                    report["benchmarks"],
+                    f"Visual Servo Baseline | {mode_tag} | L={args.latency_ms:.0f}ms + infer={args.infer_delay_ms:.0f}ms",
+                )
+            )
+            print(format_follow_signature_table(report["benchmarks"], f"Follow Signature | {mode_tag}"))
 
     for sp in args.session:
         sres = evaluate_recorded_session(sp)
@@ -1170,11 +1346,19 @@ def main() -> None:
             seed=args.seed,
         )
         report["session_replays"].append(rres)
+        sig = rres.get("follow_signature") or {}
+        gap = sig.get("gap_ms") or {}
+        mp = sig.get("micro_pause") or {}
+        s40 = sig.get("scale_40ms") or {}
         print(
             f"\n[Session Replay] {rres['session_replay']} (L={rres['plant_latency_ms']}ms, {rres['duration_s']}s)\n"
             f"  RMSE={rres['rmse_px']}px  p50={rres['p50_px']}px  p90={rres['p90_px']}px  max={rres['max_px']}px  <=30px={rres['le30_pct']}%\n"
             f"  phase_lag={rres['phase_lag_ms']}ms  rmse_aligned={rres['rmse_aligned_px']}px  "
-            f"drift_p50/p95={rres['smith_drift_p50_px']}/{rres['smith_drift_p95_px']}px  final_gain={rres['final_gain']}"
+            f"drift_p50/p95={rres['smith_drift_p50_px']}/{rres['smith_drift_p95_px']}px  "
+            f"rev={rres.get('reversal_rate_pct')}%  pauses={rres.get('human_pause_count')}  final_gain={rres['final_gain']}\n"
+            f"  follow_sig: rate={sig.get('rate_hz')}Hz  gap50/90/99={gap.get('p50')}/{gap.get('p90')}/{gap.get('p99')}ms  "
+            f"pause={mp.get('per_s')}/s({mp.get('p50_ms')}ms,{round(100.0 * (mp.get('share') or 0.0), 1)}%)  "
+            f"dv/v={s40.get('dv_over_v_p50')}  jit={sig.get('jitter_px')}px"
         )
 
     if args.json_out:

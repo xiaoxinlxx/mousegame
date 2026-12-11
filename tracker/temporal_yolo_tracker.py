@@ -35,7 +35,12 @@ from .yolo_tracker import (
     usable_dets,
 )
 
-DEFAULT_TEMPORAL_WEIGHTS = ROOT / "models" / "lie_yolo11n_temporal.pt"
+_V3_TEMPORAL_WEIGHTS = ROOT / "models" / "lie_yolo11n_temporal_v3.pt"
+DEFAULT_TEMPORAL_WEIGHTS = (
+    _V3_TEMPORAL_WEIGHTS
+    if _V3_TEMPORAL_WEIGHTS.is_file()
+    else (ROOT / "models" / "lie_yolo11n_temporal.pt")
+)
 
 
 def is_temporal_detector(detector) -> bool:

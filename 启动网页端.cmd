@@ -3,7 +3,10 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 set "MINIGAME_TRACKER=temporal-yolo11n"
-if exist "%~dp0models\lie_yolo11n_temporal.pt" (
+if exist "%~dp0models\lie_yolo11n_temporal_v3.pt" (
+    set "LIE_YOLO_WEIGHTS=models\lie_yolo11n_temporal_v3.pt"
+    set "LIE_YOLO_IMGSZ=640"
+) else if exist "%~dp0models\lie_yolo11n_temporal.pt" (
     set "LIE_YOLO_WEIGHTS=models\lie_yolo11n_temporal.pt"
     set "LIE_YOLO_IMGSZ=640"
 )

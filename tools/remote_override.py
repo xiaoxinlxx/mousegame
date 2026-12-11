@@ -74,11 +74,18 @@ DEFAULT_LATENCY_MIN_S = 0.060
 DEFAULT_LATENCY_MAX_S = 0.160
 DEFAULT_LATENCY_MAX_RATE_S = 0.050
 
-# ---- 真人连续跟靶拟人默认值（过阻尼零画圈 + 折返滞后冷却防连环锁死）----
+# ---- 真人连续跟靶拟人默认值（过阻尼零画圈 + 折返滞后冷却 + 安全区微停顿 + 远距起步缓冲/微过冲 + 速度耦合微抖）----
 DEFAULT_HUMAN_PURSUIT_ENABLED = True
 DEFAULT_HUMAN_AIM_DRIFT_PX = 5.0
 DEFAULT_HUMAN_REVERSAL_LAG_S = 0.055
 DEFAULT_HUMAN_CADENCE_JITTER = 0.16
+DEFAULT_HUMAN_PAUSE_ENABLED = True
+DEFAULT_HUMAN_PAUSE_RATE_HZ = 0.40
+DEFAULT_HUMAN_PAUSE_MS = 55.0
+DEFAULT_HUMAN_PAUSE_MAX_ERR_PX = 24.0
+DEFAULT_HUMAN_STARTUP_RAMP_S = 0.095
+DEFAULT_HUMAN_OVERSHOOT_PX = 6.5
+DEFAULT_HUMAN_TREMOR_RATIO = 0.022
 
 
 def _winmm_begin_period(ms: int = 1) -> bool:
@@ -173,6 +180,13 @@ class RemoteOverrideController:
         human_aim_drift_px: float = DEFAULT_HUMAN_AIM_DRIFT_PX,
         human_reversal_lag_s: float = DEFAULT_HUMAN_REVERSAL_LAG_S,
         human_cadence_jitter: float = DEFAULT_HUMAN_CADENCE_JITTER,
+        human_pause_enabled: bool = DEFAULT_HUMAN_PAUSE_ENABLED,
+        human_pause_rate_hz: float = DEFAULT_HUMAN_PAUSE_RATE_HZ,
+        human_pause_ms: float = DEFAULT_HUMAN_PAUSE_MS,
+        human_pause_max_err_px: float = DEFAULT_HUMAN_PAUSE_MAX_ERR_PX,
+        human_startup_ramp_s: float = DEFAULT_HUMAN_STARTUP_RAMP_S,
+        human_overshoot_px: float = DEFAULT_HUMAN_OVERSHOOT_PX,
+        human_tremor_ratio: float = DEFAULT_HUMAN_TREMOR_RATIO,
         rng: random.Random | None = None,
         clock=time.perf_counter,
         sleeper=time.sleep,
@@ -231,6 +245,13 @@ class RemoteOverrideController:
         self.human_aim_drift_px = max(0.0, min(28.0, float(human_aim_drift_px)))
         self.human_reversal_lag_s = max(0.0, min(0.25, float(human_reversal_lag_s)))
         self.human_cadence_jitter = max(0.0, min(0.45, float(human_cadence_jitter)))
+        self.human_pause_enabled = bool(human_pause_enabled)
+        self.human_pause_rate_hz = max(0.0, min(2.5, float(human_pause_rate_hz)))
+        self.human_pause_ms = max(30.0, min(120.0, float(human_pause_ms)))
+        self.human_pause_max_err_px = max(8.0, min(60.0, float(human_pause_max_err_px)))
+        self.human_startup_ramp_s = max(0.0, min(0.25, float(human_startup_ramp_s)))
+        self.human_overshoot_px = max(0.0, min(18.0, float(human_overshoot_px)))
+        self.human_tremor_ratio = max(0.0, min(0.08, float(human_tremor_ratio)))
 
         self.rng = rng or random.Random()
         self._clock = clock
@@ -308,7 +329,7 @@ class RemoteOverrideController:
         self._arc_cur: float = 0.0
         self._arc_next_ts: float = 0.0
 
-        # 真人连续跟靶生理状态（内圈低频漫游、子运动节律呼吸增益、折返生理反应滞后）
+        # 真人连续跟靶生理状态（内圈低频漫游、子运动节律呼吸增益、折返滞后、安全区微停顿、远距起步/过冲、输出层生理微抖）
         self._drift_target: list[float] = [0.0, 0.0]
         self._drift_cur: list[float] = [0.0, 0.0]
         self._drift_next_ts: float = 0.0
@@ -318,6 +339,26 @@ class RemoteOverrideController:
         self._vel_ref_dir: tuple[float, float] = (0.0, 0.0)
         self._reversal_until: float = 0.0
         self._reversal_cooldown_until: float = 0.0
+        self._pause_until: float = 0.0
+        self._pause_cooldown_until: float = 0.0
+        self._pause_count: int = 0
+        self._approach_active: bool = False
+        self._approach_start_ts: float = 0.0
+        self._approach_u0: float = 0.0
+        self._approach_dir: tuple[float, float] = (0.0, 0.0)
+        self._approach_peak_spd: float = 0.0
+        self._overshoot_vec: list[float] = [0.0, 0.0]
+        self._overshoot_peak_ts: float = 0.0
+        self._overshoot_until: float = 0.0
+        self._overshoot_cooldown_until: float = 0.0
+        self._tremor_phase: float = 0.0
+        self._tremor_env: float = 1.0
+        self._tremor_env_target: float = 1.0
+        self._tremor_env_next_ts: float = 0.0
+        self._tremor_oblique: float = 0.0
+        self._tremor_oblique_target: float = 0.0
+        self._tremor_oblique_next_ts: float = 0.0
+        self._last_tremor_px_s: float = 0.0
 
         # 遥测时间戳（供 session 日志回写光标观测延迟与发包时序）
         self._last_obs_ts: float | None = None
@@ -900,6 +941,26 @@ class RemoteOverrideController:
             self._vel_ref_dir = (0.0, 0.0)
             self._reversal_until = 0.0
             self._reversal_cooldown_until = 0.0
+            self._pause_until = 0.0
+            self._pause_cooldown_until = now + 0.35 if self.human_pursuit_enabled else 0.0
+            self._pause_count = 0
+            self._approach_active = False
+            self._approach_start_ts = 0.0
+            self._approach_u0 = 0.0
+            self._approach_dir = (0.0, 0.0)
+            self._approach_peak_spd = 0.0
+            self._overshoot_vec = [0.0, 0.0]
+            self._overshoot_peak_ts = 0.0
+            self._overshoot_until = 0.0
+            self._overshoot_cooldown_until = 0.0
+            self._tremor_phase = self.rng.uniform(0.0, math.tau) if self.human_pursuit_enabled else 0.0
+            self._tremor_env = 1.0
+            self._tremor_env_target = 1.0
+            self._tremor_env_next_ts = now
+            self._tremor_oblique = 0.0
+            self._tremor_oblique_target = 0.0
+            self._tremor_oblique_next_ts = now
+            self._last_tremor_px_s = 0.0
             self._high_conf_anchor = None
             self._target_bounds = None
             self._last_obs_ts = now if init_pos is not None else None
@@ -1704,16 +1765,129 @@ class RemoteOverrideController:
             raw_aim_y = max(t_bounds[1], min(t_bounds[3], raw_aim_y))
 
         # 真实距离先按无漫游中心计算；偏远(>32px)时自动衰减漫游
-        core_dist = math.hypot(raw_aim_x - ex0, raw_aim_y - ey0)
-        if drift_ox != 0.0 or drift_oy != 0.0:
+        core_dx = raw_aim_x - ex0
+        core_dy = raw_aim_y - ey0
+        core_dist = math.hypot(core_dx, core_dy)
+
+        # 1.6) 远距赶路（dist > 70px）钟形起步缓冲与末段受控轻过冲（仅 human_pursuit_enabled=True 生效）
+        startup_scale = 1.0
+        if self.human_pursuit_enabled:
+            if core_dist > 70.0 and not self._approach_active:
+                ux_c, uy_c = core_dx / core_dist, core_dy / core_dist
+                ev_along = evx * ux_c + evy * uy_c
+                self._approach_active = True
+                self._approach_start_ts = now
+                self._approach_u0 = min(0.55, max(0.0, (ev_along - 80.0) / 360.0))
+                self._approach_dir = (ux_c, uy_c)
+                self._approach_peak_spd = math.hypot(evx, evy)
+            if self._approach_active:
+                self._approach_peak_spd = max(self._approach_peak_spd, math.hypot(evx, evy))
+                if core_dist > 36.0:
+                    self._approach_dir = (core_dx / core_dist, core_dy / core_dist)
+                if self.human_startup_ramp_s > 0.0:
+                    u_ramp = min(
+                        1.0,
+                        self._approach_u0 + max(0.0, now - self._approach_start_ts) / self.human_startup_ramp_s,
+                    )
+                    startup_scale = 0.22 + 0.78 * (0.5 - 0.5 * math.cos(math.pi * u_ramp))
+                if core_dist <= 22.0:
+                    if (
+                        self.human_overshoot_px > 0.0
+                        and self._approach_peak_spd >= 260.0
+                        and now >= self._overshoot_cooldown_until
+                    ):
+                        ov_amp = min(12.0, self.human_overshoot_px * self.rng.uniform(0.85, 1.25))
+                        self._overshoot_vec = [
+                            self._approach_dir[0] * ov_amp,
+                            self._approach_dir[1] * ov_amp,
+                        ]
+                        self._overshoot_peak_ts = now + self.rng.uniform(0.085, 0.120)
+                        self._overshoot_until = self._overshoot_peak_ts + self.rng.uniform(0.12, 0.18)
+                        self._overshoot_cooldown_until = self._overshoot_until + 0.65
+                    self._approach_active = False
+
+            if self._overshoot_until > 0.0:
+                if now < self._overshoot_until and core_dist < 48.0:
+                    if now >= self._overshoot_peak_ts:
+                        ov_decay = math.exp(-dt / 0.065)
+                        self._overshoot_vec[0] *= ov_decay
+                        self._overshoot_vec[1] *= ov_decay
+                else:
+                    self._overshoot_vec = [0.0, 0.0]
+                    self._overshoot_peak_ts = 0.0
+                    self._overshoot_until = 0.0
+        else:
+            self._approach_active = False
+            self._overshoot_until = 0.0
+            self._overshoot_vec = [0.0, 0.0]
+
+        if drift_ox != 0.0 or drift_oy != 0.0 or self._overshoot_until > 0.0:
             drift_att = max(0.0, min(1.0, (34.0 - core_dist) / 18.0))
-            aim_x = max(8.0, min(fw - 8.0, raw_aim_x + drift_ox * drift_att))
-            aim_y = max(8.0, min(fh - 8.0, raw_aim_y + drift_oy * drift_att))
+            aim_x = max(8.0, min(fw - 8.0, raw_aim_x + drift_ox * drift_att + self._overshoot_vec[0]))
+            aim_y = max(8.0, min(fh - 8.0, raw_aim_y + drift_oy * drift_att + self._overshoot_vec[1]))
             if t_bounds is not None:
                 aim_x = max(t_bounds[0], min(t_bounds[2], aim_x))
                 aim_y = max(t_bounds[1], min(t_bounds[3], aim_y))
         else:
             aim_x, aim_y = raw_aim_x, raw_aim_y
+
+        # 1.7) 安全区轻量微停顿（40~80ms + 冷却 + 误差扩大立即打断，对齐 mouse_pause_* 语义）
+        if self.human_pursuit_enabled and self.human_pause_enabled and self.human_pause_rate_hz > 0.0:
+            in_pause = now < self._pause_until
+            if in_pause:
+                # 一旦偏出安全区、发生急折返或目标高速逃逸，立即打断微停顿恢复追靶
+                if (
+                    core_dist > (self.human_pause_max_err_px + 4.0)
+                    or in_reversal
+                    or t_spd > 340.0
+                    or (want_click and clicked != seq)
+                ):
+                    self._pause_until = 0.0
+                    in_pause = False
+            elif (
+                (not in_reversal)
+                and (not self._approach_active)
+                and core_dist <= self.human_pause_max_err_px
+                and t_spd <= 280.0
+                and (not want_click or clicked == seq)
+                and now >= self._pause_cooldown_until
+            ):
+                p_trig = 1.0 - math.exp(-self.human_pause_rate_hz * dt)
+                if self.rng.random() < p_trig:
+                    dur_s = max(
+                        0.040,
+                        min(
+                            0.080,
+                            self.rng.lognormvariate(math.log(self.human_pause_ms / 1000.0), 0.20),
+                        ),
+                    )
+                    self._pause_until = now + dur_s
+                    self._pause_cooldown_until = self._pause_until + self.rng.uniform(0.95, 1.80)
+                    self._pause_count += 1
+                    in_pause = True
+            if in_pause:
+                self._last_tremor_px_s = 0.0
+                self.stats["last_err"] = round(core_dist, 2)
+                with self._lock:
+                    decay_p = math.exp(-dt / 0.015)
+                    self._est_vel[0] *= decay_p
+                    self._est_vel[1] *= decay_p
+                    self._rem_cnt[0] = 0.0
+                    self._rem_cnt[1] = 0.0
+                    self._est_history.append(
+                        (
+                            now,
+                            self._est_pos[0],
+                            self._est_pos[1],
+                            self._cum_cnt[0],
+                            self._cum_cnt[1],
+                            self._abs_cum_cnt[0],
+                            self._abs_cum_cnt[1],
+                        )
+                    )
+                return
+        elif self._pause_until > 0.0:
+            self._pause_until = 0.0
 
         # 2) 低频同侧拟人弧度：仅在 dist > 55px 远距大飞时生效，图形内部绝不加垂直切向力（彻底根治画圈！）
         err_x = aim_x - ex0
@@ -1743,7 +1917,7 @@ class RemoteOverrideController:
             if core_dist <= self.hold_enter_px:
                 self._in_hold = True
 
-        if core_dist <= self.settle_px and t_spd < 18.0:
+        if core_dist <= self.settle_px and t_spd < 18.0 and self._overshoot_until <= 0.0:
             with self._lock:
                 self._est_vel[0] *= math.exp(-dt / 0.020)
                 self._est_vel[1] *= math.exp(-dt / 0.020)
@@ -1769,6 +1943,8 @@ class RemoteOverrideController:
         eff_pulse = pulse_mult if core_dist < 26.0 else 1.0
         kp_base = self.kp * (1.0 - 0.12 * noise_blend)
         kp_eff = (kp_base * 0.82 if self._in_hold else kp_base) * eff_pulse
+        if startup_scale < 1.0:
+            kp_eff *= 0.40 + 0.60 * startup_scale
         ff_vel_gain = 0.55 + 0.45 * ff_coh
         if in_reversal and core_dist < 26.0:
             kp_eff *= 0.78
@@ -1785,8 +1961,9 @@ class RemoteOverrideController:
         v_des_x = (svx + acc_vel_x) * ff_vel_gain + kp_eff * err_x
         v_des_y = (svy + acc_vel_y) * ff_vel_gain + kp_eff * err_y
         v_mag = math.hypot(v_des_x, v_des_y)
-        if v_mag > self.max_speed_px_s:
-            sc = self.max_speed_px_s / v_mag
+        v_max_eff = self.max_speed_px_s * startup_scale
+        if v_mag > v_max_eff:
+            sc = v_max_eff / v_mag
             v_des_x *= sc
             v_des_y *= sc
 
@@ -1795,9 +1972,50 @@ class RemoteOverrideController:
         nvx = evx + slew * (v_des_x - evx)
         nvy = evy + slew * (v_des_y - evy)
 
+        # 4.5) 速度耦合生理微抖（仅作用于输出层：平滑非白噪、垂直/斜向慢变；低速/滞回带/近终点严格归零）
+        out_vx, out_vy = nvx, nvy
+        self._last_tremor_px_s = 0.0
+        tremor_dist_lo = max(self.hold_exit_px, self.settle_px + 10.0)
+        if (
+            self.human_pursuit_enabled
+            and self.human_tremor_ratio > 0.0
+            and (not self._in_hold)
+            and core_dist > tremor_dist_lo
+        ):
+            out_spd = math.hypot(nvx, nvy)
+            if out_spd > 95.0:
+                if now >= self._tremor_env_next_ts:
+                    self._tremor_env_target = self.rng.uniform(0.55, 1.35)
+                    self._tremor_env_next_ts = now + self.rng.uniform(0.25, 0.55)
+                env_a = 1.0 - math.exp(-dt / 0.14)
+                self._tremor_env += env_a * (self._tremor_env_target - self._tremor_env)
+                if now >= self._tremor_oblique_next_ts:
+                    self._tremor_oblique_target = self.rng.uniform(-0.35, 0.35)
+                    self._tremor_oblique_next_ts = now + self.rng.uniform(0.40, 0.90)
+                obl_a = 1.0 - math.exp(-dt / 0.22)
+                self._tremor_oblique += obl_a * (self._tremor_oblique_target - self._tremor_oblique)
+                self._tremor_phase = (self._tremor_phase + dt * math.tau * 4.4) % math.tau
+
+                spd_ramp = min(1.0, (out_spd - 95.0) / 180.0)
+                dist_ramp = min(1.0, (core_dist - tremor_dist_lo) / 18.0)
+                gate = spd_ramp * dist_ramp
+                ux_v, uy_v = nvx / out_spd, nvy / out_spd
+                px_v, py_v = -uy_v, ux_v
+                cos_o = math.cos(self._tremor_oblique)
+                sin_o = math.sin(self._tremor_oblique)
+                tx_dir = px_v * cos_o + ux_v * (0.25 * sin_o)
+                ty_dir = py_v * cos_o + uy_v * (0.25 * sin_o)
+                tremor_v = (
+                    min(18.0, out_spd * self.human_tremor_ratio * self._tremor_env * gate)
+                    * math.sin(self._tremor_phase)
+                )
+                out_vx = nvx + tx_dir * tremor_v
+                out_vy = nvy + ty_dir * tremor_v
+                self._last_tremor_px_s = abs(tremor_v)
+
         # 5) 换算为小步长线性 HID 计数 + 小数余量累积（锁死在线性小步区）
-        dx_px = nvx * dt
-        dy_px = nvy * dt
+        dx_px = out_vx * dt
+        dy_px = out_vy * dt
         with self._lock:
             fx = dx_px / gx + self._rem_cnt[0]
             fy = dy_px / gy + self._rem_cnt[1]
@@ -1908,6 +2126,9 @@ class RemoteOverrideController:
                 "human_pursuit_enabled": self.human_pursuit_enabled,
                 "aim_drift_px": round(math.hypot(self._drift_cur[0], self._drift_cur[1]), 1),
                 "in_reversal_lag": now < self._reversal_until,
+                "in_human_pause": now < self._pause_until,
+                "human_pause_count": self._pause_count,
+                "last_tremor_px_s": round(self._last_tremor_px_s, 2),
                 "pulse_gain": round(self._pulse_cur, 3),
                 **self.stats,
             }

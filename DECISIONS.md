@@ -2491,3 +2491,25 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
     - 极端 27 组压测（最高 `±24 ms` UVC 抖动 + `1.2 px` 模板噪声）：全程无增益暴跳，`gx` 保持 `[0.87, 1.08]`、`cRev 0.1%~1.6%`。
   - **7 项纯伺服基准（`L=100ms, --no-human`）全部达标且多项更优**：`step overshoot=0.0%`、`ramp RMSE=3.09 / lag=+13.4ms`、`sinusoid RMSE=11.33 / p90=19.58 / lag=+10.1ms`、`circle RMSE=4.00 / lag=+1.5ms`、`random RMSE=16.79 / p90=18.60 / lag=+9.8ms`、`gain_mismatch p1=[0.27,0.53]s / p2=[0.33,0.20]s / Drift95=3.48px`、`latency_mismatch radial=+6.02px / Drift95=2.50px / Rev=0.00%`；
   - **全量回归**：`python -m unittest discover -s tests` **398/398 全绿（32.3s，含新增 UVC 抖动与噪声目标平滑回归单测）**。
+
+
+---
+
+## D-066：双机连续跟靶三项拟人化增强 + 连续跟随签名评测 + 默认视觉权重切至 v3
+- 日期：2026-12-11
+- 状态：生效（纯伺服 `--no-human` 7 项基准逐位零回退，拟人模式签名与精度达标，全量单测全绿；待实机体验复核）
+- 决定：
+  1. **三项输出层/引导层拟人化增强**（`tools/remote_override.py`，全部受 `human_pursuit_enabled` 控制，零改动 D-065 `submit_target()` / `_update_gain_rls_locked()` / Smith 预估器主干）：
+     - **安全区轻量微停顿**：`remote_human_pause_enabled=true`、`remote_human_pause_rate_hz=0.40`、`remote_human_pause_ms=55.0`（硬夹 `40~80 ms`）、`remote_human_pause_max_err_px=24.0`；仅在安全区、非急折返、非远距赶路且 `t_spd ≤ 280 px/s` 时按泊松速率触发并附带 `0.95~1.80 s` 冷却，停顿期维护 `_est_history` 保 Smith 同步；一旦 `core_dist > max_err + 4 px`、急折返或目标高速逃逸立即打断恢复追靶。
+     - **远距赶路钟形起步缓冲与单次受控小过冲**：针对 `dist > 70 px` 切入段施加 `remote_human_startup_ramp_s=0.095` 的余弦 S 曲线速度与增益起步斜坡（`0.22× → 1.00×`）；高速逼近（`peak_spd ≥ 260 px/s`）进入 `core_dist ≤ 22 px` 后仅触发 1 次 `remote_human_overshoot_px=6.5`（上限 `12 px`，冷却 `0.65 s`）的受控小过冲再指数回拉收敛。
+     - **速度耦合生理微抖（仅输出层）**：`remote_human_tremor_ratio=0.022`，以 `4.4 Hz` 连续平滑相位 + 慢变包络与斜向角叠加至最终微步输出（不回写 `_est_vel`），在低速（`≤ 95 px/s`）、进入 `_in_hold` 或靠近 `settle_px` 时严格衰减归零。
+  2. **接入 `human_profile.py` 连续跟随签名评测与配置兼容**（`tools/bench_visual_servo.py`、`web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py`）：
+     - `bench_visual_servo.py` 为每个场景与 `--replay-session` 计算 `le30_pct` 和 `human_profile.follow_signature()`（经 `cursor_series_to_events` 按真实位置变化抽样，口径与 250 Hz 真人录制一致），新增 `format_follow_signature_table()`、`summarize_follow_signatures()` 与 `--compare-human` 并排对比模式；`load_remote_params_from_settings()` 与 `web_gui_server.py` 兼容新 `remote_human_*` 配置并在缺失时回退至 `mouse_pause_*`。
+  3. **切换默认视觉权重至 v3**（`启动网页端.cmd`、`tracker/temporal_yolo_tracker.py`、`tools/local_model.py`）：
+     - `启动网页端.cmd`、`DEFAULT_TEMPORAL_WEIGHTS` 与 `LocalModelSelection` 均默认优先加载 `models/lie_yolo11n_temporal_v3.pt`（缺省时优雅回退至 `models/lie_yolo11n_temporal.pt` / `lie_yolo11s.pt`），不覆盖磁盘上原有 `lie_yolo11n_temporal.pt` 与 `lie_yolo11n_temporal_v2.pt` 备份。
+- 原因：
+  - D-065 3 局 V3 实机复测已验证稳态跟踪极稳（`≤30px 91.7%~96.6%`、`cur_rev 0.6%~1.6%`、`gx/gy ∈ [0.89, 1.06]`），具备在不破坏跟踪精度前提下补齐「微停顿 / 远距钟形起步与轻过冲 / 输出层生理微抖」拟人细节及切 v3 为默认权重的成熟条件。
+- 验证结果：
+  - **纯伺服 `--no-human`（`L=100ms`）**：7 项基准与 D-065 **逐位零回退**（`step 54.87 / 0.0%`、`ramp 3.09 / +13.4ms`、`sinusoid 11.33 / +10.1ms`、`circle 4.00 / +1.5ms`、`random 16.79 / +9.8ms`、`gain_mismatch Drift95=3.48`、`latency_mismatch Drift95=2.50`）。
+  - **拟人模式（默认 `L=100ms`）**：`step overshoot=3.4% / settle=455.5ms`（较纯伺服更快收稳且零震荡）；动态场景 `≤30px` 命中率 `ramp 100.0% / sinusoid 96.5% / circle 100.0% / random 92.7% / gain_mismatch 95.1% / latency_mismatch 100.0%`，`Rev%` 保持 `0.00%~1.45%`；22s 实机轨迹回放（`081033_1`）`≤30px=99.8%`、`Rev%=1.77%`（低于纯伺服 `1.90%`）、触发 `6` 次安全区微停顿、`gap50/90/99=10.0/12.0/31.0ms`、`pause=0.72/s (52.0ms, 5.1%)`、`jit=0.28px`。
+  - **单测**：`test_remote_override` + `test_bench_visual_servo` + `test_temporal_yolo_tracker` **67/67 全绿**；全量 `python -m unittest discover -s tests` **402/402 全绿（43.7s）**。

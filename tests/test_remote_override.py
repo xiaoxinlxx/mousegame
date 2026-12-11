@@ -1268,6 +1268,240 @@ class RemoteToggleTests(unittest.TestCase):
         self.assertLessEqual(bx, 307.0 + 751.0 - 14.0 + 1e-6)
         self.assertGreaterEqual(by, 115.0 + 14.0 - 1e-6)
 
+    def test_human_micro_pause_safe_zone_gating_and_interrupt(self):
+        """D-066：安全区微停顿仅在安全误差带内触发；一旦目标拉远立即打断恢复追靶；--no-human 永不触发。"""
+        import random
+
+        def _make_ctrl(*, human_enabled: bool, pause_rate: float = 2.5):
+            clock = [1.0]
+            prov = MockFrameProvider(cursor=(400.0, 300.0), width=1366, height=768)
+
+            class _Client:
+                def __init__(self):
+                    self.moves = []
+
+                def start(self, **kw):
+                    pass
+
+                def end(self, **kw):
+                    pass
+
+                def move_rel(self, dx, dy):
+                    self.moves.append((clock[0], dx, dy))
+                    prov.cursor[0] += dx
+                    prov.cursor[1] += dy
+
+            cli = _Client()
+            ctrl = RemoteOverrideController(
+                cli,
+                prov,
+                template=prov.patch,
+                hardware_latency_s=0.0,
+                human_pursuit_enabled=human_enabled,
+                human_pause_enabled=True,
+                human_pause_rate_hz=pause_rate,
+                human_pause_ms=60.0,
+                human_pause_max_err_px=24.0,
+                rng=random.Random(123),
+                clock=lambda: clock[0],
+                sleeper=lambda _: None,
+            )
+            ctrl._active = True
+            ctrl._reset_dual_loop_state((400.0, 300.0))
+            ctrl.cursor = (400.0, 300.0)
+            ctrl._pause_cooldown_until = 0.0
+            return ctrl, cli, clock
+
+        # 1) 开启拟人且处于安全区 (core_dist ~ 12px, t_spd ~ 120px/s)：必触发微停顿且停顿拍不发 move_rel
+        ctrl, cli, clock = _make_ctrl(human_enabled=True, pause_rate=2.5)
+        tx = 412.0
+        paused_at = None
+        for _ in range(150):
+            clock[0] += 0.010
+            tx += 1.2  # 120 px/s
+            ctrl.submit_target(tx, 300.0)
+            n_before = len(cli.moves)
+            ctrl._motion_step(0.010)
+            if ctrl.status()["in_human_pause"]:
+                paused_at = clock[0]
+                self.assertEqual(len(cli.moves), n_before, "微停顿期间不得发出 move_rel")
+                break
+        self.assertIsNotNone(paused_at, "安全区内应能触发微停顿")
+        self.assertGreaterEqual(ctrl.status()["human_pause_count"], 1)
+
+        # 2) 微停顿期间目标突然逃逸 > max_err + 4 px -> 必须立刻打断微停顿并恢复发包追靶
+        clock[0] += 0.010
+        ctrl.submit_target(tx + 90.0, 300.0)
+        n_before = len(cli.moves)
+        ctrl._motion_step(0.010)
+        self.assertFalse(ctrl.status()["in_human_pause"], "误差扩大时微停顿必须立即打断")
+        self.assertGreater(len(cli.moves), n_before, "打断后应立即输出追靶位移")
+
+        # 3) human_pursuit_enabled=False 时永不触发微停顿
+        ctrl_pure, _, clock_p = _make_ctrl(human_enabled=False, pause_rate=2.5)
+        tx_p = 412.0
+        for _ in range(150):
+            clock_p[0] += 0.010
+            tx_p += 1.2
+            ctrl_pure.submit_target(tx_p, 300.0)
+            ctrl_pure._motion_step(0.010)
+        self.assertEqual(ctrl_pure.status()["human_pause_count"], 0)
+        self.assertFalse(ctrl_pure.status()["in_human_pause"])
+
+    def test_long_range_bell_startup_ramp_and_controlled_overshoot(self):
+        """D-066：dist>70px 远距切入段应有钟形起步缓冲与单次受控小过冲，且纯伺服关闭该机制。"""
+        import random
+
+        def _run_step(human_enabled: bool):
+            clock = [1.0]
+            prov = MockFrameProvider(cursor=(400.0, 300.0), width=1366, height=768)
+
+            class _Client:
+                def __init__(self):
+                    self.moves = []
+
+                def start(self, **kw):
+                    pass
+
+                def end(self, **kw):
+                    pass
+
+                def move_rel(self, dx, dy):
+                    self.moves.append((dx, dy))
+                    prov.cursor[0] += dx
+                    prov.cursor[1] += dy
+
+            cli = _Client()
+            ctrl = RemoteOverrideController(
+                cli,
+                prov,
+                template=prov.patch,
+                hardware_latency_s=0.0,
+                human_pursuit_enabled=human_enabled,
+                human_aim_drift_px=0.0,
+                human_pause_enabled=False,
+                human_startup_ramp_s=0.10,
+                human_overshoot_px=7.0,
+                human_tremor_ratio=0.0,
+                arc_max_ratio=0.0,
+                rng=random.Random(7),
+                clock=lambda: clock[0],
+                sleeper=lambda _: None,
+            )
+            ctrl._active = True
+            ctrl._reset_dual_loop_state((400.0, 300.0))
+            ctrl.cursor = (400.0, 300.0)
+
+            early_steps = []
+            overshoot_armed = 0
+            was_armed = False
+            xs = []
+            for i in range(60):
+                clock[0] += 0.010
+                ctrl.submit_target(560.0, 300.0)  # +160px 阶跃
+                n0 = len(cli.moves)
+                ctrl._motion_step(0.010)
+                dx = cli.moves[-1][0] if len(cli.moves) > n0 else 0
+                if i < 5:
+                    early_steps.append(dx)
+                armed_now = ctrl._overshoot_until > clock[0]
+                if armed_now and not was_armed:
+                    overshoot_armed += 1
+                was_armed = armed_now
+                xs.append(prov.cursor[0])
+            return early_steps, overshoot_armed, max(xs), xs[-1]
+
+        early_h, ov_cnt_h, max_x_h, end_x_h = _run_step(True)
+        early_p, ov_cnt_p, max_x_p, _ = _run_step(False)
+
+        # 1) 钟形起步缓冲：拟人模式前 5 拍累计位移明显更柔和，不顶满最大步长
+        self.assertLess(sum(early_h), sum(early_p), f"远距起步应更柔和: human={early_h}, pure={early_p}")
+        # 2) 单次受控轻过冲并回拉收敛
+        self.assertEqual(ov_cnt_h, 1, "单次远距高速切入应仅触发 1 次受控轻过冲")
+        self.assertGreater(max_x_h, 560.0, "应出现轻微过冲")
+        self.assertLessEqual(max_x_h - 560.0, 14.0, f"过冲幅度应受控: {max_x_h - 560.0:.2f}px")
+        self.assertLess(abs(end_x_h - 560.0), 6.0, f"过冲后应柔和回拉收敛，终点={end_x_h:.1f}")
+        # 3) 纯伺服关闭该机制
+        self.assertEqual(ov_cnt_p, 0)
+        self.assertLessEqual(max_x_p - 560.0, 1.0)
+
+    def test_velocity_coupled_tremor_zero_at_low_speed_and_hold(self):
+        """D-066：输出层生理微抖仅在高速离圈时生效，低速、进滞回带、近终点或纯伺服必须严格归零。"""
+        import random
+
+        clock = [1.0]
+        prov = MockFrameProvider(cursor=(400.0, 300.0), width=1366, height=768)
+
+        class _Client:
+            def start(self, **kw):
+                pass
+
+            def end(self, **kw):
+                pass
+
+            def move_rel(self, dx, dy):
+                prov.cursor[0] += dx
+                prov.cursor[1] += dy
+
+        ctrl = RemoteOverrideController(
+            _Client(),
+            prov,
+            template=prov.patch,
+            hardware_latency_s=0.0,
+            human_pursuit_enabled=True,
+            human_pause_enabled=False,
+            human_aim_drift_px=0.0,
+            human_startup_ramp_s=0.0,
+            human_overshoot_px=0.0,
+            human_tremor_ratio=0.025,
+            arc_max_ratio=0.0,
+            rng=random.Random(19),
+            clock=lambda: clock[0],
+            sleeper=lambda _: None,
+        )
+        ctrl._active = True
+        ctrl._reset_dual_loop_state((400.0, 300.0))
+        ctrl.cursor = (400.0, 300.0)
+
+        # 1) 高速离圈移动 -> 输出层微抖非零且幅值有界
+        seen_nonzero = 0.0
+        for i in range(20):
+            clock[0] += 0.010
+            ctrl.submit_target(650.0, 300.0)
+            ctrl._motion_step(0.010)
+            seen_nonzero = max(seen_nonzero, ctrl._last_tremor_px_s)
+        self.assertGreater(seen_nonzero, 0.5, "高速赶路阶段应激活速度耦合生理微抖")
+        self.assertLessEqual(seen_nonzero, 18.0 + 1e-6)
+
+        # 2) 进入滞回带 (_in_hold=True) -> 严格归零
+        ctrl._est_pos = [644.0, 300.0]
+        ctrl._est_vel = [300.0, 0.0]
+        ctrl._in_hold = True
+        clock[0] += 0.010
+        ctrl.submit_target(650.0, 300.0)
+        ctrl._motion_step(0.010)
+        self.assertEqual(ctrl._last_tremor_px_s, 0.0, "滞回带内生理微抖必须严格归零")
+
+        # 3) 低速（即使不在 hold 且距离 > 20px）-> 严格归零
+        ctrl._est_pos = [610.0, 300.0]
+        ctrl._est_vel = [0.0, 0.0]
+        ctrl._in_hold = False
+        ctrl.kp = 1.5  # 1.5 * 40 = 60 px/s < 95 px/s
+        clock[0] += 0.010
+        ctrl.submit_target(650.0, 300.0)
+        ctrl._motion_step(0.010)
+        self.assertEqual(ctrl._last_tremor_px_s, 0.0, "低速阶段生理微抖必须严格归零")
+
+        # 4) 关闭拟人 -> 严格归零
+        ctrl.kp = 9.0
+        ctrl.human_pursuit_enabled = False
+        ctrl._est_pos = [400.0, 300.0]
+        ctrl._est_vel = [350.0, 0.0]
+        clock[0] += 0.010
+        ctrl.submit_target(650.0, 300.0)
+        ctrl._motion_step(0.010)
+        self.assertEqual(ctrl._last_tremor_px_s, 0.0, "human_pursuit_enabled=False 时必须归零")
+
 
 if __name__ == "__main__":
     unittest.main()
