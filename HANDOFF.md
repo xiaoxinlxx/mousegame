@@ -6,7 +6,7 @@
 
 > **D-067 速览（内置环形缓存录像，2026-12-11）**：新增 `tools/ring_buffer_recorder.py`（19s 环形缓存 + 非阻塞 0.45s 收尾 + 后台异步 MP4 + 保留最近 20 个）；
 > 接入 `tools/web_gui_server.py` 主循环与 `/api/status`，网页新增「录像方式（内置/外部热键）」下拉与缓存时长/保留数控件；
-> 新增 `force_flush()`：`/api/shutdown` 退出前先结算已预约的一局再 `os._exit`。单测 `tests/test_ring_buffer_recorder.py` **6/6 OK**。
+> 新增 `force_flush()`：`/api/shutdown` 退出前先结算已预约的一局再 `os._exit`。单测 `tests/test_ring_buffer_recorder.py` **6/6 OK**。（2026-12-11 已重建 `.venv`，全量 `unittest discover` 408/OK；旧 venv 备份在 `Desktop\mousegame_venv_broken_20261211`）
 > **只保证双机模式**：本机 WGC 双缓冲复用数组会让存引用产生帧别名，后续运行场景全部为双机（SHM 每次 `.copy()`）。
 
 ## 推荐阅读顺序

@@ -10,6 +10,7 @@
 - **退出不丢最后一局**：新增 `FrameRingBufferRecorder.force_flush()`，`/api/shutdown` 的 `_delayed_exit` 先 `force_flush()` 再 `close(wait_timeout=3.0)` 才 `os._exit(0)`。
 - **验证**：`tests/test_ring_buffer_recorder.py` **6/6 OK**（含真实 MP4 写盘 + `VideoCapture` 读回 44 帧 @30fps；新增 force_flush 用例 10 帧 @30fps）。
 - **已知限制（按所有者决定不复用单机）**：本机 `ThreadedWindowCapture` 用双缓冲复用数组（`window_capture.py:591-599`），录像器存引用会**帧别名**；**双机 SHM 模式每次 `.copy()`，无此问题**，后续运行场景全部为双机。
+- **环境修复（2026-12-11，本轮）**：`mousegame\.venv` **已重建**（`python -m venv --system-site-packages`，3.12.10；旧 venv 整体移到仓库外 `C:\Users\admin\Desktop\mousegame_venv_broken_20261211` 可回滚）。根因是旧 venv 里 `os.open(...,0o600)` 在 TEMP 返回 EACCES / 卡住，导致 `tempfile.mkdtemp()` 挂死。重建后 `mkdtemp` 恢复正常，torch 2.14.1 / cv2 4.14.0 / ultralytics 8.4.184 / mss 10.2.0 均由 base site-packages 继承、无需联网装包；`unittest discover -s tests` → **Ran 408 / OK（41.9s）**，`tests.test_ring_buffer_recorder` 6/6、`test_shared_frame_source + test_remote_override` 73/73 均为原生通过（不再需要外部解释器代跑）。
 - **环境阻塞（非本次改动）**：`mousegame\.venv` 的 `tempfile` 在本机 `os.open(...,0o600)` 报 EACCES/卡住，`unittest discover` 在该 venv 里跑不起来；以上 6 项是借用另一个可用解释器（`maple` 的 venv）跑的。
 
 ### 上轮：双机连续跟靶三项拟人化增强 + 连续跟随签名评测 + 默认视觉权重切至 v3（D-066，2026-12-11）
