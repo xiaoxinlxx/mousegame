@@ -336,6 +336,9 @@ class SharedFrameReader:
         self.frames_read = 0
         self.writer_closed = False
         self.writer_pid = 0
+        self.last_pid = 0
+        self.last_seq = 0
+        self.restarts = 0
         self._fallback_seq = 0
 
     # ---- 底层 ----
@@ -359,6 +362,22 @@ class SharedFrameReader:
     def _slot(self) -> int:
         return _u32(self._buf, self.layout.slot_offset)
 
+    def _record_frame_state(self, seq: int, pid: int = 0) -> None:
+        """同步最新 writer_pid 与 seq；检测到换进程或 seq 回退时重置 last_seq。"""
+        restarted = False
+        if pid != 0:
+            if self.last_pid != 0 and pid != self.last_pid:
+                self.last_seq = 0
+                restarted = True
+            self.last_pid = pid
+        if seq > 0 and self.last_seq > 0 and seq < self.last_seq:
+            self.last_seq = 0
+            restarted = True
+        if restarted:
+            self.restarts += 1
+        if seq > 0:
+            self.last_seq = int(seq)
+
     def _read_lkvm_v1(self) -> tuple[np.ndarray | None, int, bool]:
         """SKILL.md Phase 1 标准 LKVM v1 防撕裂读（支持 Case A 静止 / Case B 推进 1 帧至对槽）。"""
         buf = self._buf
@@ -368,13 +387,18 @@ class SharedFrameReader:
             magic1, ver1, slot_size1, slot1, w1, h1_px, fmt1, dlen1, seq1, _ts1, pid1 = h1
             if magic1 != MAGIC_BYTES or ver1 != 1:
                 self.writer_closed = True
+                self.writer_pid = 0
                 return None, 0, False
             self.writer_pid = int(pid1)
             if pid1 == 0:
                 self.writer_closed = True
                 return None, 0, False
             self.writer_closed = False
-            if seq1 == 0 or w1 <= 0 or h1_px <= 0 or slot1 not in (0, 1):
+            if (
+                seq1 == 0
+                or not (64 <= w1 <= MAX_FRAME_DIM and 64 <= h1_px <= MAX_FRAME_DIM)
+                or slot1 not in (0, 1)
+            ):
                 return None, 0, False
             if fmt1 not in (FMT_BGR, FMT_BGRA, FMT_RGB, FMT_RGBA):
                 return None, 0, False
@@ -395,6 +419,7 @@ class SharedFrameReader:
             magic2, ver2, slot_size2, slot2, w2, h2_px, fmt2, dlen2, seq2, _ts2, pid2 = h2
             if magic2 != MAGIC_BYTES or ver2 != 1 or pid2 == 0:
                 self.writer_closed = True
+                self.writer_pid = 0
                 return None, 0, False
             same_geom = (
                 slot_size2 == slot_size1
@@ -430,6 +455,7 @@ class SharedFrameReader:
                         header_format="lkvm_v1",
                     )
                 self.frames_read += 1
+                self._record_frame_state(int(seq1), pid=int(pid1))
                 return frame, int(seq1), False
 
         self.tear_drops += 1
@@ -459,6 +485,7 @@ class SharedFrameReader:
                 stable = False
             if stable:
                 self.frames_read += 1
+                self._record_frame_state(int(seq_before))
                 return frame, seq_before, False
 
         self.tear_drops += 1
@@ -511,6 +538,9 @@ class LocalKVMSharedFrameSource:
         max_retries: int = 3,
         poll_s: float = 0.001,
         open_retry_s: float = 2.0,
+        reopen_interval_s: float = 0.5,
+        clock=None,
+        opener=None,
     ) -> None:
         self.name = name
         self.target_fps = float(target_fps)
@@ -520,6 +550,9 @@ class LocalKVMSharedFrameSource:
         self.seq_policy = seq_policy
         self.max_retries = int(max_retries)
         self.poll_s = float(poll_s)
+        self.reopen_interval_s = max(0.05, float(reopen_interval_s))
+        self._clock = clock or time.perf_counter
+        self._opener = opener or open_named_mapping
 
         self.capture_mode = "LocalKVM-SHM"
         self.hwnd = 0
@@ -527,22 +560,50 @@ class LocalKVMSharedFrameSource:
         self.is_minimized = False
         self.latest_frame: np.ndarray | None = None
         self.frame_id = 0
+        self.last_pid = 0
+        self.last_seq = 0
+        self.reconnect_count = 0
+        self.restart_count = 0
         self.running = True
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._shm: SharedMemory | None = None
         self._reader: SharedFrameReader | None = None
         self._last_open_error: str | None = None
-        self._open_deadline = time.perf_counter() + max(0.0, open_retry_s)
+        self._open_deadline = self._clock() + max(0.0, open_retry_s)
         self._next_reopen_at = 0.0
         self._next_emit = 0.0
+        self._seen_lkvm_v1 = False
+        self._waiting_reconnect = False
+        self._was_disconnected = False
         self._open(raise_if_missing=False)
 
     # ---- 打开 ----
+    def _is_uninitialized_lkvm_buffer(self, buf) -> bool:
+        """判定共享内存是否处于 LKVM 未就绪状态（writer_pid=0 或头部刚清零）。"""
+        buf_len = len(buf)
+        if buf_len < HEADER_SIZE_V1:
+            return self._seen_lkvm_v1
+        magic = _u32(buf, 0)
+        if magic == MAGIC and _u32(buf, 4) == 1 and _u16(buf, 6) == 0:
+            self._seen_lkvm_v1 = True
+            pid = LKVM_V1_HEADER_STRUCT.unpack_from(buf, 0)[10]
+            return pid == 0
+        if self._seen_lkvm_v1:
+            return True
+        if self.seq_policy != "none" and buf_len >= HEADER_SIZE_V1 + 2 * LKVM_MIN_SLOT_SIZE:
+            if bytes(buf[:HEADER_SIZE_V1]) == b"\x00" * HEADER_SIZE_V1:
+                probe_end = min(buf_len, HEADER_SIZE_V1 + 256)
+                if bytes(buf[HEADER_SIZE_V1:probe_end]) == b"\x00" * (probe_end - HEADER_SIZE_V1):
+                    return True
+        return False
+
     def _open(self, raise_if_missing: bool = True) -> bool:
         shm = None
         try:
-            shm = open_named_mapping(self.name)
+            shm = self._opener(self.name)
+            if self._is_uninitialized_lkvm_buffer(shm.buf):
+                raise FrameSourceError("写入端已关闭或未就绪（writer_pid=0），等待重连")
             reader = SharedFrameReader(
                 shm.buf,
                 width=self.width,
@@ -551,6 +612,8 @@ class LocalKVMSharedFrameSource:
                 seq_policy=self.seq_policy,
                 max_retries=self.max_retries,
             )
+            if reader.layout.header_format == "lkvm_v1":
+                self._seen_lkvm_v1 = True
         except FrameSourceError as exc:
             if shm is not None:
                 try:
@@ -562,17 +625,34 @@ class LocalKVMSharedFrameSource:
                 raise
             return False
         with self._lock:
+            old_shm = self._shm
+            old_reader = self._reader
             self._shm = shm
             self._reader = reader
+            self._waiting_reconnect = False
+            if self._was_disconnected:
+                self.reconnect_count += 1
+                self.last_seq = 0
+                self._was_disconnected = False
+        if old_reader is not None:
+            old_reader._buf = None
+            del old_reader
+        if old_shm is not None:
+            try:
+                old_shm.close()
+            except (BufferError, OSError):
+                pass
         self._last_open_error = None
         self.capture_mode = f"LocalKVM-SHM[{reader.layout.width}x{reader.layout.height}]"
         return True
 
-    def _drop_handle(self) -> None:
+    def _drop_handle(self, clear_latest: bool = False) -> None:
         with self._lock:
             reader, shm = self._reader, self._shm
             self._reader = None
             self._shm = None
+            if clear_latest:
+                self.latest_frame = None
         if reader is not None:
             reader._buf = None
             del reader
@@ -591,76 +671,114 @@ class LocalKVMSharedFrameSource:
         return self._last_open_error
 
     def stats(self) -> dict:
-        reader = self._reader
-        return {
-            "source": "local_kvm",
-            "name": self.name,
-            "available": reader is not None,
-            "capture_mode": self.capture_mode,
-            "frames_read": reader.frames_read if reader else 0,
-            "tear_drops": reader.tear_drops if reader else 0,
-            "tear_guard": reader.layout.tear_guard if reader else "none",
-            "header_format": reader.layout.header_format if reader else None,
-            "writer_pid": reader.writer_pid if reader else 0,
-            "layout": (
-                {
-                    "width": reader.layout.width,
-                    "height": reader.layout.height,
-                    "channels": reader.layout.channels,
-                    "stride": reader.layout.stride,
-                    "slot_count": reader.layout.slot_count,
-                    "has_header": reader.layout.has_header,
-                }
-                if reader
-                else None
-            ),
-            "error": self._last_open_error,
-        }
+        with self._lock:
+            reader = self._reader
+            return {
+                "source": "local_kvm",
+                "name": self.name,
+                "available": reader is not None,
+                "waiting_reconnect": self._waiting_reconnect,
+                "capture_mode": self.capture_mode,
+                "frames_read": reader.frames_read if reader else 0,
+                "tear_drops": reader.tear_drops if reader else 0,
+                "tear_guard": reader.layout.tear_guard if reader else "none",
+                "header_format": reader.layout.header_format if reader else None,
+                "writer_pid": reader.writer_pid if reader else 0,
+                "last_pid": self.last_pid,
+                "last_seq": self.last_seq,
+                "reconnect_count": self.reconnect_count,
+                "restart_count": self.restart_count,
+                "layout": (
+                    {
+                        "width": reader.layout.width,
+                        "height": reader.layout.height,
+                        "channels": reader.layout.channels,
+                        "stride": reader.layout.stride,
+                        "slot_count": reader.layout.slot_count,
+                        "has_header": reader.layout.has_header,
+                    }
+                    if reader
+                    else None
+                ),
+                "error": self._last_open_error,
+            }
 
     # ---- 读取 ----
     def _pump(self) -> tuple[np.ndarray | None, int]:
-        reader = self._reader
-        if reader is None:
-            now = time.perf_counter()
-            if now >= self._next_reopen_at:
-                self._next_reopen_at = now + 0.5
-                self._open(raise_if_missing=False)
-                reader = self._reader
+        with self._lock:
+            reader = self._reader
             if reader is None:
-                return None, 0
-        frame, seq, torn = reader.read()
-        if reader.writer_closed:
-            # 写入端已优雅退出（writer_pid=0），释放旧句柄以便对端重启后自动重连
-            self._last_open_error = "写入端已关闭（writer_pid=0），等待重连"
-            self._drop_handle()
-            self._next_reopen_at = time.perf_counter() + 0.5
-            return None, 0
-        if frame is not None:
+                now = self._clock()
+                if now >= self._next_reopen_at:
+                    self._next_reopen_at = now + self.reopen_interval_s
+                    self._open(raise_if_missing=False)
+                    reader = self._reader
+                if reader is None:
+                    return None, self.frame_id
+
+            frame, seq, _torn = reader.read()
+            if reader.writer_closed:
+                # 写入端已优雅退出（writer_pid=0），释放旧句柄以便对端重启后自动重连
+                self._last_open_error = "写入端已关闭（writer_pid=0），等待重连"
+                self._drop_handle(clear_latest=True)
+                self._waiting_reconnect = True
+                self._was_disconnected = True
+                self._next_reopen_at = self._clock() + self.reopen_interval_s
+                self.capture_mode = "LocalKVM-SHM[等待重连]"
+                return None, self.frame_id
+            if frame is None:
+                return None, self.frame_id
+
+            cur_pid = int(reader.writer_pid)
+            seq_int = int(seq) if seq else 0
+            restarted = False
+            if cur_pid != 0:
+                if self.last_pid != 0 and cur_pid != self.last_pid:
+                    self.last_seq = 0
+                    restarted = True
+                self.last_pid = cur_pid
+            if self.last_seq > 0 and 0 < seq_int < self.last_seq:
+                self.last_seq = 0
+                restarted = True
+            if restarted:
+                self.restart_count += 1
+
+            # 有头帧且 seq 与上一次一致时，说明对端未出新帧（或多消费者重读），保持 frame_id 不变
+            if reader.layout.has_header and seq_int > 0 and seq_int == self.last_seq:
+                return self.latest_frame, self.frame_id
+
+            if seq_int > 0:
+                self.last_seq = seq_int
             self.capture_mode = f"LocalKVM-SHM[{frame.shape[1]}x{frame.shape[0]}]"
-            with self._lock:
-                self.latest_frame = frame
-                self.frame_id = int(seq) if seq else self.frame_id + 1
-        return frame, self.frame_id
+            self.latest_frame = frame
+            self.frame_id += 1
+            return frame, self.frame_id
 
     def read(self) -> tuple[np.ndarray | None, bool, int]:
         frame, fid = self._pump()
         if frame is None:
-            return self.latest_frame, False, self.frame_id
+            with self._lock:
+                return self.latest_frame, False, self.frame_id
         return frame, False, fid
 
     def wait_new_frame(
         self, last_frame_id: int, timeout: float = 0.05
     ) -> tuple[np.ndarray | None, bool, int]:
-        deadline = time.perf_counter() + max(0.0, timeout)
+        deadline = self._clock() + max(0.0, timeout)
         while True:
             frame, fid = self._pump()
             if frame is not None and fid != last_frame_id:
                 return frame, False, fid
-            now = time.perf_counter()
+            now = self._clock()
+            with self._lock:
+                reader = self._reader
+                has_header = reader.layout.has_header if reader is not None else True
+                latest = self.latest_frame
+                cur_fid = self.frame_id
             if now >= deadline:
-                return self.latest_frame, False, self.frame_id
+                return latest, False, cur_fid
             # 无头裸帧的 seq 是内部计数，会一直「变」；按 target_fps 节流避免空转。
-            if self._reader is not None and not self._reader.layout.has_header and self.target_fps > 0:
+            if reader is not None and not has_header and self.target_fps > 0:
                 self._next_emit = max(self._next_emit, now)
                 sleep_s = min(self.poll_s, max(0.0, self._next_emit - now))
             else:
@@ -670,7 +788,8 @@ class LocalKVMSharedFrameSource:
 
     def close(self) -> None:
         self.running = False
-        self._drop_handle()
+        self._waiting_reconnect = False
+        self._drop_handle(clear_latest=True)
 
     def __enter__(self) -> "LocalKVMSharedFrameSource":
         return self

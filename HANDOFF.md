@@ -1,8 +1,14 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-11（D-067）
+最后更新：2026-12-15（D-068）
 
-> **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；单测 393 项全绿。
+> **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；全量单测 412 项全绿。
+
+> **D-068 速览（`LocalKVM_Frame_v1` 生产端重启自动重连与 seq/PID 自愈，2026-12-15）**：
+> 修复了 `maple` 退出（`writer_pid == 0`）并重启后 `mousegame` 无法继续抓帧的问题（`tracker/shared_frame_source.py` 中对应类为 `SharedFrameReader` 与 `LocalKVMSharedFrameSource`）：
+> 1. 检测到 `writer_pid == 0` 或 LKVM 头失效/清零时释放句柄并清空 `latest_frame`，进入等待重连状态，每 `0.5 s`（`reopen_interval_s`）尝试重开 `LocalKVM_Frame_v1` 且防止误降级为 `"bare"` 裸帧，待 `writer_pid != 0` 且有效尺寸与帧数据就绪自动恢复；
+> 2. 在 `SharedFrameReader` 与 `LocalKVMSharedFrameSource` 中追踪 `last_pid` / `last_seq`，检测到 `writer_pid` 变更或 `seq < last_seq` 时自动将 `last_seq` 重置为 `0`、更新 `last_pid`，并使 `frame_id` 跨重启严格单调递增，以 `RLock` 保证多消费者稳定恢复出图与状态机检测。
+> 3. 新增 `ProducerRestartReconnectTests` 4 项用例：`tests/test_shared_frame_source.py` **26/26 OK**，全量 `unittest discover -s tests` **412/412 OK（44.412s）**（`.venv` 已可用）。
 
 > **D-067 速览（内置环形缓存录像，2026-12-11）**：新增 `tools/ring_buffer_recorder.py`（19s 环形缓存 + 非阻塞 0.45s 收尾 + 后台异步 MP4 + 保留最近 20 个）；
 > 接入 `tools/web_gui_server.py` 主循环与 `/api/status`，网页新增「录像方式（内置/外部热键）」下拉与缓存时长/保留数控件；
@@ -26,7 +32,11 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-11，D-066）：在零改动 D-065 主干前提下补全双机连续跟靶三项拟人特征（安全区轻量微停顿、远距钟形起步缓冲与单次受控小过冲、输出层速度耦合生理微抖），于 `tools/bench_visual_servo.py` 接入 `human_profile.follow_signature()` 连续跟随签名评测，并将默认视觉权重切换至 v3（`models/lie_yolo11n_temporal_v3.pt`），全量单测 402/402 全绿。**
+- **本轮（2026-12-15，D-068）：修复双机共享内存 `LocalKVM_Frame_v1` 在生产端（`maple`）退出并重启后无法继续抓帧的问题，新增 4 项模拟单测，全量 412/412 全绿。**
+  - **改动范围**：`tracker/shared_frame_source.py`（`SharedFrameReader` + `LocalKVMSharedFrameSource`）、`tests/test_shared_frame_source.py`（`ProducerRestartReconnectTests`）。
+  - **关键验收**：`tests/test_shared_frame_source.py` **26/26 OK**；全量 `.venv\Scripts\python.exe -m unittest discover -s tests` **412/412 OK（44.412s）**。
+  - **接手第一步**：在真实双机环境下启动 `mousegame` 与 `maple`，中途关闭并重启 `maple`，验证 `mousegame` 无需重启即可自动从 `LocalKVM_Frame_v1` 恢复出图与状态机检测（实机联调待确认）。
+- **上轮（2026-12-11，D-066）：在零改动 D-065 主干前提下补全双机连续跟靶三项拟人特征（安全区轻量微停顿、远距钟形起步缓冲与单次受控小过冲、输出层速度耦合生理微抖），于 `tools/bench_visual_servo.py` 接入 `human_profile.follow_signature()` 连续跟随签名评测，并将默认视觉权重切换至 v3（`models/lie_yolo11n_temporal_v3.pt`），全量单测 402/402 全绿。**
   - **改动范围**：`tools/remote_override.py`、`tools/bench_visual_servo.py`、`web_settings.json`、`tools/input_controller.py`、`tools/web_gui_server.py`、`启动网页端.cmd`、`tracker/temporal_yolo_tracker.py`、`tools/local_model.py`、`tests/test_remote_override.py`、`tests/test_bench_visual_servo.py`。
   - **关键验收**：`--no-human` 7 项基准与 D-065 逐位零回退；默认拟人模式 `step overshoot=3.4%`、动态 6 场景 `≤30px` 命中率 `92.7%~100.0%`、`Rev% 0.00%~1.45%`；22s 实机轨迹回放（`081033_1`）`≤30px=99.8%`、`Rev%=1.77%`、`pauses=6`、`gap50/90/99=10.0/12.0/31.0ms`、`jit=0.28px`；默认模型已验证解析到 `models/lie_yolo11n_temporal_v3.pt`（保留 v2 磁盘备份）；全量单测 **402/402 全绿（43.7s）**。
   - **接手第一步**：重启 `启动网页端.cmd`（无需再手动选模型，自动加载 v3）在真实双机硬件上跑 1~2 局验证 D-066 拟人手感（微停顿、远距起步/轻过冲与微抖），如有偏好可微调 `web_settings.json` 中的 `remote_human_*` 参数。

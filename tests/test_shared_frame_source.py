@@ -6,6 +6,7 @@
 """
 
 import struct
+import time
 import unittest
 
 import numpy as np
@@ -13,6 +14,7 @@ import numpy as np
 from tracker.shared_frame_source import (
     MAGIC,
     FrameSourceError,
+    LocalKVMSharedFrameSource,
     SharedFrameReader,
     open_frame_source,
     parse_layout,
@@ -339,6 +341,243 @@ class LkvmV1StandardLayoutTests(unittest.TestCase):
         self.assertEqual(seq1, 1)
         self.assertEqual(f1.shape, (64, 64, 3))
         self.assertTrue(np.all(f1 == 55))
+
+
+class _FakeShmMapping:
+    """模拟命名共享内存句柄，用于验证断开释放与重启重开。"""
+
+    def __init__(self, buf: bytearray) -> None:
+        self.buf = buf
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class ProducerRestartReconnectTests(unittest.TestCase):
+    """验证生产者退出（writer_pid=0）释放句柄、0.5s 重试重连与 PID/seq 回退恢复。"""
+
+    HEADER = struct.Struct("<4sIIIIIIIQQI12x")
+
+    def _new_lkvm_buf(self, max_w: int = 80, max_h: int = 64) -> tuple[bytearray, int]:
+        slot_size = max(6144, ((max_w * max_h * 3 + 4095) // 4096) * 4096)
+        return bytearray(64 + 2 * slot_size), slot_size
+
+    def _write_frame(
+        self,
+        buf: bytearray,
+        slot_size: int,
+        *,
+        w: int,
+        h: int,
+        seq: int,
+        slot: int,
+        pid: int,
+        val: int,
+    ) -> None:
+        dlen = w * h * 3
+        if dlen > 0:
+            off = 64 + slot * slot_size
+            buf[off : off + dlen] = bytes([val]) * dlen
+        self.HEADER.pack_into(buf, 0, b"LKVM", 1, slot_size, slot, w, h, 1, dlen, seq, 1000 + seq, pid)
+
+    def test_exit_releases_handle_polls_every_half_sec_and_recovers_after_restart(self):
+        buf1, slot_size = self._new_lkvm_buf()
+        self._write_frame(buf1, slot_size, w=64, h=64, seq=10, slot=0, pid=1001, val=21)
+
+        fake_clock = [0.0]
+        state = {"shm_present": True, "buf": buf1, "handles": [], "open_calls": 0}
+
+        def opener(_name: str):
+            state["open_calls"] += 1
+            if not state["shm_present"]:
+                raise FrameSourceError("映射尚未重建")
+            h = _FakeShmMapping(state["buf"])
+            state["handles"].append(h)
+            return h
+
+        src = LocalKVMSharedFrameSource(
+            name="FakeLocalKVM",
+            width=64,
+            height=64,
+            reopen_interval_s=0.5,
+            clock=lambda: fake_clock[0],
+            opener=opener,
+        )
+        self.addCleanup(src.close)
+        self.assertTrue(src.available)
+        self.assertEqual(state["open_calls"], 1)
+
+        # 1) 正常读取第 1 帧
+        f1, is_min1, fid1 = src.wait_new_frame(0, timeout=0.0)
+        self.assertFalse(is_min1)
+        self.assertEqual(fid1, 1)
+        self.assertEqual(f1.shape, (64, 64, 3))
+        self.assertTrue(np.all(f1 == 21))
+        self.assertEqual(src.last_pid, 1001)
+        self.assertEqual(src.last_seq, 10)
+
+        # 2) maple 退出：writer_pid=0 -> 释放旧句柄，进入等待重连状态，不再吐出旧帧
+        self._write_frame(buf1, slot_size, w=64, h=64, seq=10, slot=0, pid=0, val=21)
+        state["shm_present"] = False
+        f_closed, _, fid_closed = src.read()
+        self.assertIsNone(f_closed)
+        self.assertEqual(fid_closed, fid1)
+        self.assertTrue(state["handles"][0].closed)
+        self.assertFalse(src.available)
+        self.assertTrue(src.stats()["waiting_reconnect"])
+        calls_at_close = state["open_calls"]
+
+        # 3) 未满 0.5s 不重开；每过 0.5s 尝试重开 1 次，且全零头或 pid=0 时不退化成 bare 帧
+        fake_clock[0] = 0.2
+        src.read()
+        self.assertEqual(state["open_calls"], calls_at_close)
+
+        # 0.5s：对端刚建段（全零缓冲），应拒绝并立即关闭临时句柄
+        buf2, slot_size2 = self._new_lkvm_buf()
+        state["shm_present"] = True
+        state["buf"] = buf2
+        fake_clock[0] = 0.5
+        f_zero, _, _ = src.read()
+        self.assertIsNone(f_zero)
+        self.assertEqual(state["open_calls"], calls_at_close + 1)
+        self.assertTrue(state["handles"][-1].closed)
+        self.assertFalse(src.available)
+
+        # 1.0s：对端写出 LKVM 头但 writer_pid=0，仍拒绝并释放句柄
+        self._write_frame(buf2, slot_size2, w=80, h=64, seq=1, slot=0, pid=0, val=33)
+        fake_clock[0] = 1.0
+        f_pid0, _, _ = src.read()
+        self.assertIsNone(f_pid0)
+        self.assertEqual(state["open_calls"], calls_at_close + 2)
+        self.assertTrue(state["handles"][-1].closed)
+
+        # 1.5s：新进程 pid=2002 启动，先写入 w=0,h=0,seq=0 占位头 -> 重连成功但暂不出空帧
+        self._write_frame(buf2, slot_size2, w=0, h=0, seq=0, slot=0, pid=2002, val=0)
+        fake_clock[0] = 1.5
+        f_init, _, _ = src.wait_new_frame(fid_closed, timeout=0.0)
+        self.assertIsNone(f_init)
+        self.assertTrue(src.available)
+        self.assertFalse(state["handles"][-1].closed)
+        self.assertFalse(src.stats()["waiting_reconnect"])
+        self.assertEqual(src.reconnect_count, 1)
+
+        # 4) 新进程发出 seq=1（80x64）-> 无缝恢复出图，frame_id 单调递增且捕获模式更新
+        self._write_frame(buf2, slot_size2, w=80, h=64, seq=1, slot=0, pid=2002, val=77)
+        f2, _, fid2 = src.wait_new_frame(fid_closed, timeout=0.0)
+        self.assertIsNotNone(f2)
+        self.assertEqual(f2.shape, (64, 80, 3))
+        self.assertTrue(np.all(f2 == 77))
+        self.assertGreater(fid2, fid1)
+        self.assertEqual(src.last_pid, 2002)
+        self.assertEqual(src.last_seq, 1)
+        self.assertEqual(src.restart_count, 1)
+        self.assertEqual(src.capture_mode, "LocalKVM-SHM[80x64]")
+
+        # 5) 后续帧 seq=2 正常递增
+        self._write_frame(buf2, slot_size2, w=80, h=64, seq=2, slot=1, pid=2002, val=88)
+        f3, _, fid3 = src.wait_new_frame(fid2, timeout=0.0)
+        self.assertEqual(fid3, fid2 + 1)
+        self.assertTrue(np.all(f3 == 88))
+
+    def test_in_place_pid_change_and_seq_reset_without_zero_pid_pause(self):
+        buf, slot_size = self._new_lkvm_buf()
+        self._write_frame(buf, slot_size, w=64, h=64, seq=50, slot=0, pid=1001, val=11)
+
+        src = LocalKVMSharedFrameSource(
+            name="FakeInPlace",
+            width=64,
+            height=64,
+            opener=lambda _n: _FakeShmMapping(buf),
+        )
+        self.addCleanup(src.close)
+
+        f1, _, fid1 = src.wait_new_frame(0, timeout=0.0)
+        self.assertTrue(np.all(f1 == 11))
+        self.assertEqual((src.last_pid, src.last_seq), (1001, 50))
+
+        # 读端未采到 pid=0，对端直接原地重启为 pid=2002 且 seq 从 1 重新开始
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=1, pid=2002, val=22)
+        f2, _, fid2 = src.wait_new_frame(fid1, timeout=0.0)
+        self.assertTrue(np.all(f2 == 22))
+        self.assertGreater(fid2, fid1)
+        self.assertEqual((src.last_pid, src.last_seq, src.restart_count), (2002, 1, 1))
+
+        # 即使 seq 恰好同为 1，但 writer_pid 再次切换（2002 -> 3003），也必须识别为新帧
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=0, pid=3003, val=33)
+        f3, _, fid3 = src.wait_new_frame(fid2, timeout=0.0)
+        self.assertTrue(np.all(f3 == 33))
+        self.assertGreater(fid3, fid2)
+        self.assertEqual((src.last_pid, src.last_seq, src.restart_count), (3003, 1, 2))
+
+    def test_same_pid_seq_rollback_resets_last_seq_in_reader_and_source(self):
+        buf, slot_size = self._new_lkvm_buf()
+        self._write_frame(buf, slot_size, w=64, h=64, seq=20, slot=0, pid=4004, val=44)
+
+        reader = SharedFrameReader(buf)
+        f1, seq1, torn1 = reader.read()
+        self.assertFalse(torn1)
+        self.assertEqual((seq1, reader.last_pid, reader.last_seq, reader.restarts), (20, 4004, 20, 0))
+        self.assertTrue(np.all(f1 == 44))
+
+        # seq 回退到 1（同 PID 内部重置）
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=1, pid=4004, val=55)
+        f2, seq2, torn2 = reader.read()
+        self.assertFalse(torn2)
+        self.assertEqual((seq2, reader.last_pid, reader.last_seq, reader.restarts), (1, 4004, 1, 1))
+        self.assertTrue(np.all(f2 == 55))
+
+        # 验证 LocalKVMSharedFrameSource 对同 PID seq 回退也能推进 frame_id
+        self._write_frame(buf, slot_size, w=64, h=64, seq=15, slot=0, pid=4004, val=66)
+        src = LocalKVMSharedFrameSource(
+            name="FakeRollback",
+            width=64,
+            height=64,
+            opener=lambda _n: _FakeShmMapping(buf),
+        )
+        self.addCleanup(src.close)
+        _, _, fid1 = src.wait_new_frame(0, timeout=0.0)
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=1, pid=4004, val=77)
+        f3, _, fid2 = src.wait_new_frame(fid1, timeout=0.0)
+        self.assertTrue(np.all(f3 == 77))
+        self.assertEqual(fid2, fid1 + 1)
+        self.assertEqual((src.last_seq, src.restart_count), (1, 1))
+
+    def test_dual_consumers_stay_consistent_across_restart(self):
+        buf, slot_size = self._new_lkvm_buf()
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=0, pid=5001, val=12)
+        src = LocalKVMSharedFrameSource(
+            name="FakeDual",
+            width=64,
+            height=64,
+            reopen_interval_s=0.05,
+            opener=lambda _n: _FakeShmMapping(buf),
+        )
+        self.addCleanup(src.close)
+
+        # 两个下游（例如 web_gui_server + RemoteVisionLoop）共用同一帧源实例
+        fa1, _, a_fid1 = src.wait_new_frame(0, timeout=0.0)
+        fb1, _, b_fid1 = src.wait_new_frame(0, timeout=0.0)
+        self.assertEqual(a_fid1, b_fid1)
+        self.assertTrue(np.all(fa1 == 12))
+        self.assertTrue(np.all(fb1 == 12))
+
+        # 写入端退出 -> 两方都不再拿到旧帧
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=0, pid=0, val=12)
+        fa_down, _, _ = src.wait_new_frame(a_fid1, timeout=0.0)
+        fb_down, _, _ = src.wait_new_frame(b_fid1, timeout=0.0)
+        self.assertIsNone(fa_down)
+        self.assertIsNone(fb_down)
+
+        # 写入端重启发 seq=1 -> 两方均能检测到 fid != last_fid 并恢复出图
+        time.sleep(0.06)
+        self._write_frame(buf, slot_size, w=64, h=64, seq=1, slot=0, pid=5002, val=99)
+        fa2, _, a_fid2 = src.wait_new_frame(a_fid1, timeout=0.0)
+        fb2, _, b_fid2 = src.wait_new_frame(b_fid1, timeout=0.0)
+        self.assertGreater(a_fid2, a_fid1)
+        self.assertEqual(b_fid2, a_fid2)
+        self.assertTrue(np.all(fa2 == 99))
+        self.assertTrue(np.all(fb2 == 99))
 
 
 if __name__ == "__main__":

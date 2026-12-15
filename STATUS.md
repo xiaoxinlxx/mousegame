@@ -1,9 +1,23 @@
 # STATUS.md — 项目状态
 
-最后更新：2026-12-10
+最后更新：2026-12-15
 
 ## 已完成
-### 本次：内置环形缓存录像（环缓冲直录 MP4，19s 窗 + 非阻塞延迟收尾 + 退出强制结算，D-067，2026-12-11）
+### 本次：LocalKVM_Frame_v1 生产端重启后自动重连与 seq/PID 回退自愈（D-068，2026-12-15）
+
+- **根因定位（`tracker/shared_frame_source.py`）**：
+  1. 原 `LocalKVMSharedFrameSource._open()` 未拒绝 `writer_pid == 0` 或刚创建的 LKVM 全零缓冲（`>= HEADER_SIZE_V1 + 2 * LKVM_MIN_SLOT_SIZE`），重开窗口期容易静默降级为 `"bare"`（`seq_policy="none"`）导致彻底丢失 LKVM 头部与 `writer_pid` 校验；同时旧 `_drop_handle()` 未清空 `latest_frame` 且 `_pump()`/`_open()`/`wait_new_frame()` 缺少统一锁与跨重启的 `last_pid` / `last_seq` 状态追踪。
+  2. `LocalKVMSharedFrameSource.frame_id` 直接透传原始 `seq`，生产者重启把 `seq` 归零重建后若未同步重置 `last_seq` 并单调推进 `frame_id`，极易与消费者持有的 `last_frame_id` 碰撞或卡死。
+- **核心修复（`tracker/shared_frame_source.py`：`SharedFrameReader` + `LocalKVMSharedFrameSource`，说明：仓库中对应类即此二者，无单独 `LocalKVMShmClient` 类）**：
+  1. **退出释放句柄 + 0.5 s 轮询重连 + 防裸帧降级**：检测到 `writer_pid == 0` 或头部失效时立即 `_drop_handle(clear_latest=True)` 释放句柄、置 `waiting_reconnect=True`（`capture_mode="LocalKVM-SHM[等待重连]"`），每 `0.5 s`（`reopen_interval_s`）重试 `_open()`；`_open()` 识别 `_seen_lkvm_v1`、全零 LKVM 双缓冲与 `writer_pid == 0` 并主动拒绝关闭临时句柄，直到 `writer_pid != 0` 且有效宽高（`64..MAX_FRAME_DIM`）与帧数据就绪才自动恢复出图。
+  2. **PID 切换与 `seq < last_seq` 自动重置**：`SharedFrameReader` 与 `LocalKVMSharedFrameSource` 均追踪 `last_pid` / `last_seq`（及 `restarts` / `restart_count` / `reconnect_count`），当 `writer_pid` 变更或 `0 < seq < last_seq` 时自动将 `last_seq` 重置为 `0` 并更新 `last_pid`；`LocalKVMSharedFrameSource.frame_id` 改为跨重启严格单调自增（同 `seq` 不推进），配合 `RLock` 锁保护确保多消费者（`web_gui_server` + `RemoteVisionLoop`）无缝衔接恢复状态机检测，无需重启 `mousegame`。
+- **单测与全量回归（`tests/test_shared_frame_source.py`）**：
+  - 新增 `ProducerRestartReconnectTests`（4 项：退出释放句柄+0.5s重连+全零/`pid=0`/占位头过渡恢复、不经过 `pid=0` 的原地换 PID 与 `seq` 复位、`SharedFrameReader`/`LocalKVMSharedFrameSource` 同 PID `seq < last_seq` 回退重置、双消费者跨重启一致性）；
+  - 定向单测：`.venv\Scripts\python.exe -m unittest tests/test_shared_frame_source.py -v` → **26/26 OK（0.063s）**；
+  - 全量单测（沙箱外允许访问用户目录 `Ultralytics\settings.json`）：`.venv\Scripts\python.exe -m unittest discover -s tests` → **412/412 OK（44.412s）**。
+- **待确认**：真实双机环境下关闭并重启 `maple` 后，确认 `mousegame` 网页端与视觉状态机无需重启即可自动恢复出图（真机实测验证待确认）。
+
+### 上轮：内置环形缓存录像（环缓冲直录 MP4，19s 窗 + 非阻塞延迟收尾 + 退出强制结算，D-067，2026-12-11）
 
 - **新模块** `tools/ring_buffer_recorder.py`：`deque + RLock` 环形缓存，**19.0s 时间窗**（所有者指定，非 40s）与 `max_memory_mb=4096` 双淘汰；`schedule_save/poll_flush` **非阻塞** 0.45s 延迟收尾；后台单写盘线程（`queue(maxsize=3)`，daemon）；编码 FPS 按真实时间跨度 `(n-1)/span` 钳 `[10,120]`；`cleanup_old_recordings` 保留最近 20；`status()` 暴露缓存帧数/时长/内存/上次落盘。
 - **接线**（`tools/web_gui_server.py`）：`push_frame + poll_flush` 在主循环新帧处（L1032-1033）；`just_exited_active` 时按 `replay_record_mode` 分发（`builtin` → `schedule_save`；`hotkey` → 原 `simulate_hotkey`，L1291-1305）；`/api/status` 合并 `ring_recorder.status()`（L1551-1552）；网页「小游戏结束后自动录像」新增录像方式下拉 + 缓存时长 + 最大保留数（L2017-2032、L2358-2363、L2392-2396）。

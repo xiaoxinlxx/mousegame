@@ -2534,3 +2534,21 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   跨模块回归（`test_shared_frame_source` + `test_remote_override`）在本机借用可用解释器跑得 66/73，其余 7 项因该解释器缺 `mss` 而报错（环境差异，非改动引起）。
 - 已知环境问题：`mousegame\.venv` 的 `tempfile` 在本机 `os.open(...,0o600)` 返回 EACCES/卡住，`unittest discover` 在该 venv 内跑不起来，待重建 venv。
 - 状态：生效。
+
+## D-068：LocalKVM_Frame_v1 生产端退出/重启自动重连与 PID/seq 回退重置（2026-12-15）
+
+- 背景：双机模式下 `maple`（写入端）退出并重新启动后，`mousegame` 无法继续从 `LocalKVM_Frame_v1` 抓帧，必须重启 `mousegame` 才能恢复。
+- 决定：
+  1. **区分 `parse_layout()` 纯函数契约与 `LocalKVMSharedFrameSource._open()` 重连门控**（`tracker/shared_frame_source.py`）：
+     - 保持 `parse_layout()` 与直接实例化 `SharedFrameReader(buf)` 的兼容性（如裸帧测试和 `pid=0` 仅通过 `read()` 置 `writer_closed=True`），将 `writer_pid == 0` 拒绝打开与全零 LKVM 双缓冲屏蔽放进 `LocalKVMSharedFrameSource._open()`（`_is_uninitialized_lkvm_buffer`）：只要曾经见过 `LKVM` 头（`_seen_lkvm_v1`）、或段大小 `>= HEADER_SIZE_V1 + 2 * LKVM_MIN_SLOT_SIZE` 且头区全零、或 `writer_pid == 0`，就立刻关闭临时映射句柄并留在等待重连状态，防止重启瞬间误降级为 `"bare"`（`seq_policy="none"`）。
+  2. **句柄释放 + 0.5 s 重连节拍 + 清空旧帧缓存**：
+     - 读到 `writer_closed=True` 时立即 `_drop_handle(clear_latest=True)` 释放 `MapViewOfFile` / `SharedMemory` 句柄（避免消费端占着旧节区句柄阻止内核对象清理），并清空 `latest_frame`，以 `reopen_interval_s=0.5` 重试 `_open()`，直到 `writer_pid != 0` 且有效尺寸（`64..MAX_FRAME_DIM`）与 `seq >= 1` 帧就绪后自动恢复。
+  3. **双向 PID 切换与 `seq < last_seq` 回退重置 + 单调 `frame_id`**：
+     - 在 `SharedFrameReader` 与 `LocalKVMSharedFrameSource` 中同时维护 `last_pid` 与 `last_seq`（含 `_record_frame_state`）：当检测到 `writer_pid` 变化或 `0 < seq < last_seq` 时自动将 `last_seq` 重置为 `0` 并更新 `last_pid`（同时保留 `_pump` 同 `seq` 帧去重语义，确保多消费者调用 `wait_new_frame(last_frame_id)` 行为一致）；
+     - `LocalKVMSharedFrameSource.frame_id` 改为跨重连严格单调自增，避免对端重启从 `seq=1` 重新计数时与下游持有的 `last_frame_id` 冲突；`_pump`/`_open`/`_drop_handle`/`stats`/`wait_new_frame` 统一由 `threading.RLock` 保护。
+- 原因：最小改动复用既有 `open_frame_source()` 与 `wait_new_frame()` 契约，既兼容独立 `SharedFrameReader` 单测，又彻底消除 `maple` 退出/快速重启时句柄泄漏、误判裸帧与 `frame_id`/`seq` 停滞问题。
+- 影响面：`tracker/shared_frame_source.py`、`tests/test_shared_frame_source.py`。未改 `web_settings.json`、`web_gui_server.py` 主逻辑与远程控鼠协议。
+- 验证：
+  - `tests/test_shared_frame_source.py`：**26/26 OK（0.063s）**（含新增 `ProducerRestartReconnectTests` 4 项模拟用例）；
+  - 全量 `.venv\Scripts\python.exe -m unittest discover -s tests`：**412/412 OK（44.412s）**（真机联合重启验证待确认）。
+- 状态：生效。
