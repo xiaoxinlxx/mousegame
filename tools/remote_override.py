@@ -74,6 +74,25 @@ DEFAULT_LATENCY_MIN_S = 0.060
 DEFAULT_LATENCY_MAX_S = 0.160
 DEFAULT_LATENCY_MAX_RATE_S = 0.050
 
+# ---- 目标 One-Euro 自适应滤波 + in_hold 滞回死区 + 视觉离群跳变门控（D-069）----
+DEFAULT_ONE_EURO_ENABLED = True
+DEFAULT_ONE_EURO_MIN_CUTOFF = 1.6
+DEFAULT_ONE_EURO_BETA = 0.18
+DEFAULT_ONE_EURO_D_CUTOFF = 1.2
+DEFAULT_HOLD_DEADBAND_ENABLED = True
+DEFAULT_HOLD_DEADBAND_ENTER_PX = 3.5
+DEFAULT_HOLD_DEADBAND_EXIT_PX = 5.0
+DEFAULT_HOLD_DEADBAND_REENTER_PX = 2.0
+DEFAULT_HOLD_DEADBAND_EXIT_TICKS = 3
+DEFAULT_HOLD_DEADBAND_MAX_SPEED_PX_S = 35.0
+DEFAULT_HOLD_AXIS_DEADBAND_MAX_SPEED_PX_S = 22.0
+DEFAULT_VISION_JUMP_GATING_ENABLED = True
+DEFAULT_VISION_JUMP_MAX_PX = 150.0
+DEFAULT_VISION_MAX_OBS_AGE_MS = 350.0
+DEFAULT_VISION_REANCHOR_FRAMES = 2
+DEFAULT_VISION_SUSPICIOUS_REANCHOR_FRAMES = 3
+DEFAULT_VISION_REANCHOR_TOL_PX = 45.0
+
 # ---- 真人连续跟靶拟人默认值（过阻尼零画圈 + 折返滞后冷却 + 安全区微停顿 + 远距起步缓冲/微过冲 + 速度耦合微抖）----
 DEFAULT_HUMAN_PURSUIT_ENABLED = True
 DEFAULT_HUMAN_AIM_DRIFT_PX = 5.0
@@ -133,6 +152,51 @@ class MoveStats:
     locate_failures: int = 0
 
 
+class _OneEuroAxis:
+    """一维 One-Euro 自适应低通滤波器（Casiez et al., 2012）。
+
+    低速/静止时 cutoff 收敛到 min_cutoff，压制检测框微抖；
+    目标高速移动时按 beta * |dx/dt| 自动放宽截止频率以消除相位滞后。
+    """
+
+    def __init__(
+        self,
+        min_cutoff: float = DEFAULT_ONE_EURO_MIN_CUTOFF,
+        beta: float = DEFAULT_ONE_EURO_BETA,
+        d_cutoff: float = DEFAULT_ONE_EURO_D_CUTOFF,
+    ) -> None:
+        self.min_cutoff = max(0.05, float(min_cutoff))
+        self.beta = max(0.0, float(beta))
+        self.d_cutoff = max(0.05, float(d_cutoff))
+        self._x_prev: float | None = None
+        self._dx_prev: float = 0.0
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        r = math.tau * cutoff * dt
+        return r / (r + 1.0)
+
+    def reset(self, x: float | None = None) -> None:
+        self._x_prev = None if x is None else float(x)
+        self._dx_prev = 0.0
+
+    def filter(self, x: float, dt: float) -> float:
+        x = float(x)
+        if self._x_prev is None or dt <= 1e-6:
+            self._x_prev = x
+            self._dx_prev = 0.0
+            return x
+        dx = (x - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = self._dx_prev + a_d * (dx - self._dx_prev)
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = self._x_prev + a * (x - self._x_prev)
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        return x_hat
+
+
 class RemoteOverrideController:
     """远程接管控制器：异步多模板视觉闭环（Smith 预估器）+ 100 Hz 连续微步平滑输出。"""
 
@@ -175,6 +239,24 @@ class RemoteOverrideController:
         hold_exit_px: float = DEFAULT_HOLD_EXIT_PX,
         target_smooth_s: float = DEFAULT_TARGET_SMOOTH_S,
         arc_max_ratio: float = DEFAULT_ARC_MAX_RATIO,
+        # ---- One-Euro / Hold 滞回死区 / 视觉离群门控（D-069）----
+        one_euro_enabled: bool = DEFAULT_ONE_EURO_ENABLED,
+        one_euro_min_cutoff: float = DEFAULT_ONE_EURO_MIN_CUTOFF,
+        one_euro_beta: float = DEFAULT_ONE_EURO_BETA,
+        one_euro_d_cutoff: float = DEFAULT_ONE_EURO_D_CUTOFF,
+        hold_deadband_enabled: bool = DEFAULT_HOLD_DEADBAND_ENABLED,
+        hold_deadband_enter_px: float = DEFAULT_HOLD_DEADBAND_ENTER_PX,
+        hold_deadband_exit_px: float = DEFAULT_HOLD_DEADBAND_EXIT_PX,
+        hold_deadband_reenter_px: float = DEFAULT_HOLD_DEADBAND_REENTER_PX,
+        hold_deadband_exit_ticks: int = DEFAULT_HOLD_DEADBAND_EXIT_TICKS,
+        hold_deadband_max_speed_px_s: float = DEFAULT_HOLD_DEADBAND_MAX_SPEED_PX_S,
+        hold_axis_deadband_max_speed_px_s: float = DEFAULT_HOLD_AXIS_DEADBAND_MAX_SPEED_PX_S,
+        vision_jump_gating_enabled: bool = DEFAULT_VISION_JUMP_GATING_ENABLED,
+        vision_jump_max_px: float = DEFAULT_VISION_JUMP_MAX_PX,
+        vision_max_obs_age_ms: float = DEFAULT_VISION_MAX_OBS_AGE_MS,
+        vision_reanchor_frames: int = DEFAULT_VISION_REANCHOR_FRAMES,
+        vision_suspicious_reanchor_frames: int = DEFAULT_VISION_SUSPICIOUS_REANCHOR_FRAMES,
+        vision_reanchor_tol_px: float = DEFAULT_VISION_REANCHOR_TOL_PX,
         # ---- 真人连续跟靶拟人参数 ----
         human_pursuit_enabled: bool = DEFAULT_HUMAN_PURSUIT_ENABLED,
         human_aim_drift_px: float = DEFAULT_HUMAN_AIM_DRIFT_PX,
@@ -241,6 +323,23 @@ class RemoteOverrideController:
         self.hold_exit_px = max(self.hold_enter_px + 2.0, float(hold_exit_px))
         self.target_smooth_s = max(0.0, float(target_smooth_s))
         self.arc_max_ratio = max(0.0, min(0.15, float(arc_max_ratio)))
+        self.one_euro_enabled = bool(one_euro_enabled)
+        self.one_euro_min_cutoff = max(0.05, min(12.0, float(one_euro_min_cutoff)))
+        self.one_euro_beta = max(0.0, min(2.0, float(one_euro_beta)))
+        self.one_euro_d_cutoff = max(0.05, min(12.0, float(one_euro_d_cutoff)))
+        self.hold_deadband_enabled = bool(hold_deadband_enabled)
+        self.hold_deadband_reenter_px = max(0.2, min(8.0, float(hold_deadband_reenter_px)))
+        self.hold_deadband_enter_px = max(self.hold_deadband_reenter_px + 0.2, min(12.0, float(hold_deadband_enter_px)))
+        self.hold_deadband_exit_px = max(self.hold_deadband_enter_px + 0.5, min(16.0, float(hold_deadband_exit_px)))
+        self.hold_deadband_exit_ticks = max(1, min(12, int(hold_deadband_exit_ticks)))
+        self.hold_deadband_max_speed_px_s = max(5.0, min(200.0, float(hold_deadband_max_speed_px_s)))
+        self.hold_axis_deadband_max_speed_px_s = max(5.0, min(200.0, float(hold_axis_deadband_max_speed_px_s)))
+        self.vision_jump_gating_enabled = bool(vision_jump_gating_enabled)
+        self.vision_jump_max_px = max(40.0, min(800.0, float(vision_jump_max_px)))
+        self.vision_max_obs_age_ms = max(60.0, min(2000.0, float(vision_max_obs_age_ms)))
+        self.vision_reanchor_frames = max(2, min(6, int(vision_reanchor_frames)))
+        self.vision_suspicious_reanchor_frames = max(self.vision_reanchor_frames, min(8, int(vision_suspicious_reanchor_frames)))
+        self.vision_reanchor_tol_px = max(10.0, min(150.0, float(vision_reanchor_tol_px)))
         self.human_pursuit_enabled = bool(human_pursuit_enabled)
         self.human_aim_drift_px = max(0.0, min(28.0, float(human_aim_drift_px)))
         self.human_reversal_lag_s = max(0.0, min(0.25, float(human_reversal_lag_s)))
@@ -278,6 +377,8 @@ class RemoteOverrideController:
             "gain_y": round(g0, 3),
             "est_latency_ms": round(self._est_latency_s * 1000.0, 1),
             "output_hz": round(self.output_hz, 1),
+            "vision_outlier_drops": 0,
+            "vision_reanchors": 0,
         }
 
         # ---- 双环状态（全部由 self._lock 保护）----
@@ -323,6 +424,22 @@ class RemoteOverrideController:
         # 前馈方向一致性门控 [0, 1]（平滑运动=1.0 零滞后，急折返/阶跃迅速降权防过冲）
         self._ff_coherence: float = 1.0
         self._in_hold: bool = False
+        self._one_euro_x = _OneEuroAxis(
+            self.one_euro_min_cutoff, self.one_euro_beta, self.one_euro_d_cutoff
+        )
+        self._one_euro_y = _OneEuroAxis(
+            self.one_euro_min_cutoff, self.one_euro_beta, self.one_euro_d_cutoff
+        )
+        self._hold_deadband_locked: bool = False
+        self._hold_need_relock: bool = False
+        self._hold_exit_streak: int = 0
+        self._axis_hold_locked: list[bool] = [False, False]
+        self._axis_hold_need_relock: list[bool] = [False, False]
+        self._axis_hold_enter_streak: list[int] = [0, 0]
+        self._axis_hold_exit_streak: list[int] = [0, 0]
+        self._vision_outlier_pos: tuple[float, float] | None = None
+        self._vision_outlier_streak: int = 0
+        self._vision_outlier_ts: float = -1e9
 
         # 低频慢变拟人弧度状态
         self._arc_target: float = 0.0
@@ -928,6 +1045,18 @@ class RemoteOverrideController:
             self._target_noise_px = 0.0
             self._ff_coherence = 1.0
             self._in_hold = False
+            self._one_euro_x.reset(init_pos[0] if init_pos is not None else None)
+            self._one_euro_y.reset(init_pos[1] if init_pos is not None else None)
+            self._hold_deadband_locked = False
+            self._hold_need_relock = False
+            self._hold_exit_streak = 0
+            self._axis_hold_locked = [False, False]
+            self._axis_hold_need_relock = [False, False]
+            self._axis_hold_enter_streak = [0, 0]
+            self._axis_hold_exit_streak = [0, 0]
+            self._vision_outlier_pos = None
+            self._vision_outlier_streak = 0
+            self._vision_outlier_ts = -1e9
             self._consec_locate_fail = 0
             self._arc_cur = 0.0
             self._arc_target = 0.0
@@ -999,6 +1128,15 @@ class RemoteOverrideController:
             self._rem_cnt = [0.0, 0.0]
             self._want_click = False
             self._in_hold = False
+            self._one_euro_x.reset(None)
+            self._one_euro_y.reset(None)
+            self._hold_deadband_locked = False
+            self._hold_need_relock = False
+            self._hold_exit_streak = 0
+            self._axis_hold_locked = [False, False]
+            self._axis_hold_need_relock = [False, False]
+            self._axis_hold_enter_streak = [0, 0]
+            self._axis_hold_exit_streak = [0, 0]
 
     def end(self, reason: str | None = None) -> None:
         """结束接管：停双环线程并归还控制权。幂等。"""
@@ -1065,6 +1203,8 @@ class RemoteOverrideController:
                     ny = ay + (ny - ay) * blend
 
             if self._smooth_target is None or (now - self._target_ts) > 0.35:
+                self._one_euro_x.reset(nx)
+                self._one_euro_y.reset(ny)
                 self._smooth_target = (nx, ny)
                 self._target_vel = (0.0, 0.0)
                 self._target_acc = (0.0, 0.0)
@@ -1083,18 +1223,34 @@ class RemoteOverrideController:
                 # 预测当前平滑目标
                 px = sx + vx * dt
                 py = sy + vy * dt
-                rx = nx - px
-                ry = ny - py
-                rmag = math.hypot(rx, ry)
-                if rmag > 45.0:
-                    # 阶跃大跳/重锁：清零目标速度、加速度与前馈一致性，杜绝阶跃前馈超调
+                rmag_raw = math.hypot(nx - px, ny - py)
+                if rmag_raw > 45.0:
+                    # 阶跃大跳/重锁：同步重置 One-Euro 与目标速度/加速度/前馈一致性，杜绝阶跃滞后与超调
+                    self._one_euro_x.reset(nx)
+                    self._one_euro_y.reset(ny)
                     self._smooth_target = (nx, ny)
                     self._target_vel = (0.0, 0.0)
                     self._target_acc = (0.0, 0.0)
                     self._prev_inst_vel = None
                     self._ff_coherence = 0.0
                 else:
-                    # 在线估计检测二阶抖动噪声底：匀速斜坡=0、干净0.5Hz圆周≈0.15~0.35px、实机YOLO框抖动≈1.5~4.5px
+                    # One-Euro 速度自适应前置平滑：低速/静止压掉 2~5px 检测框抖动，高速自动放开零滞后
+                    if self.one_euro_enabled:
+                        self._one_euro_x.min_cutoff = self.one_euro_min_cutoff
+                        self._one_euro_x.beta = self.one_euro_beta
+                        self._one_euro_x.d_cutoff = self.one_euro_d_cutoff
+                        self._one_euro_y.min_cutoff = self.one_euro_min_cutoff
+                        self._one_euro_y.beta = self.one_euro_beta
+                        self._one_euro_y.d_cutoff = self.one_euro_d_cutoff
+                        fx = self._one_euro_x.filter(nx, dt)
+                        fy = self._one_euro_y.filter(ny, dt)
+                    else:
+                        fx, fy = nx, ny
+                    rx = fx - px
+                    ry = fy - py
+                    rmag = math.hypot(rx, ry)
+
+                    # 在线估计检测二阶抖动噪声底（基于原始输入）：匀速斜坡=0、实机YOLO框抖动≈1.5~4.5px
                     if self._prev_inst_vel is not None:
                         d2_px = 0.5 * math.hypot(
                             inst_vx - self._prev_inst_vel[0],
@@ -1107,7 +1263,7 @@ class RemoteOverrideController:
                     self._prev_inst_vel = (inst_vx, inst_vy)
                     noise_blend = max(0.0, min(1.0, (self._target_noise_px - 0.55) / 1.25))
 
-                    if rmag >= (1.2 + 0.8 * noise_blend) or prev_spd > 25.0:
+                    if rmag >= (1.2 + 0.8 * noise_blend) or prev_spd > 25.0 or (self.one_euro_enabled and rmag >= 0.35):
                         # 前馈方向一致性门控：平滑运动迅速恢复至 1.0，急折返/急刹立刻降权防甩飞
                         coh_target = 1.0
                         if prev_spd > 45.0 and inst_spd > 45.0:
@@ -1567,24 +1723,125 @@ class RemoteOverrideController:
         if not loc.ok:
             self._consec_locate_fail += 1
             if self.templates and self._consec_locate_fail >= 3:
-                now_h = self._clock()
-                if (now_h - self._last_home_ts) >= 2.0:
-                    self._last_home_ts = now_h
-                    self._home_cursor_to_center()
+                # 若估计光标仍在石盘有效区内或靠近当前目标（多为光标悬停目标时被图形遮挡），
+                # 严禁调用 _home_cursor_to_center() 把光标强制甩往左上角。
+                in_local_zone = False
+                with self._lock:
+                    if self._est_pos is not None:
+                        ex_c, ey_c = self._est_pos
+                        if self._target_bounds is not None:
+                            bx0, by0, bx1, by1 = self._target_bounds
+                            if (bx0 - 40.0) <= ex_c <= (bx1 + 40.0) and (by0 - 40.0) <= ey_c <= (by1 + 40.0):
+                                in_local_zone = True
+                        if (not in_local_zone) and self._target is not None:
+                            if math.hypot(self._target[0] - ex_c, self._target[1] - ey_c) <= 45.0:
+                                in_local_zone = True
+                if not in_local_zone:
+                    now_h = self._clock()
+                    if (now_h - self._last_home_ts) >= 2.0:
+                        self._last_home_ts = now_h
+                        self._home_cursor_to_center()
             return
 
         self._consec_locate_fail = 0
         obs_x, obs_y = float(loc.x), float(loc.y)
-        self.cursor = (obs_x, obs_y)
+        self.apply_vision_observation(
+            obs_x,
+            obs_y,
+            t_obs=t_obs,
+            now=self._clock(),
+            fw=fw,
+            fh=fh,
+        )
+
+    def apply_vision_observation(
+        self,
+        obs_x: float,
+        obs_y: float,
+        *,
+        t_obs: float,
+        now: float | None = None,
+        fw: int | None = None,
+        fh: int | None = None,
+    ) -> bool:
+        """处理单帧视觉光标观测（含离群跳变门控、在线延迟估计、RLS 增益自适应与 Smith 纠偏）。
+
+        返回 True 表示观测通过校验并已更新估计器；False 表示作为离群/超时假点被拦截。
+        """
+        obs_x = float(obs_x)
+        obs_y = float(obs_y)
+        cur_now = float(t_obs if now is None else now)
+        obs_age_ms = max(0.0, (cur_now - t_obs) * 1000.0)
 
         with self._lock:
-            self._last_obs_ts = t_obs
+            if fw is None or fh is None:
+                fw, fh = self._frame_size
+            fw = max(64, int(fw))
+            fh = max(64, int(fh))
+
             if self._est_pos is None:
+                self.cursor = (obs_x, obs_y)
+                self._last_obs_ts = t_obs
                 self._est_pos = [obs_x, obs_y]
+                self._vision_outlier_pos = None
+                self._vision_outlier_streak = 0
                 self._est_history.append(
                     (t_obs, obs_x, obs_y, self._cum_cnt[0], self._cum_cnt[1], self._abs_cum_cnt[0], self._abs_cum_cnt[1])
                 )
-                return
+                return True
+
+            delayed = self._lookup_delayed_est_locked(t_obs - self._est_latency_s)
+            ref_x = delayed[0] if delayed is not None else self._est_pos[0]
+            ref_y = delayed[1] if delayed is not None else self._est_pos[1]
+            jump_dist = math.hypot(obs_x - ref_x, obs_y - ref_y)
+
+            in_top_left = obs_x < 120.0 and obs_y < 120.0
+            near_screen_edge = (obs_x < 40.0 or obs_x > fw - 40.0 or obs_y < 40.0 or obs_y > fh - 40.0)
+            outside_roi = False
+            if self._target_bounds is not None:
+                bx0, by0, bx1, by1 = self._target_bounds
+                if obs_x < (bx0 - 60.0) or obs_x > (bx1 + 60.0) or obs_y < (by0 - 60.0) or obs_y > (by1 + 60.0):
+                    outside_roi = True
+            is_suspicious_region = in_top_left or near_screen_edge or outside_roi
+            is_stale_obs = obs_age_ms > self.vision_max_obs_age_ms
+
+            is_outlier = False
+            if self.vision_jump_gating_enabled:
+                if jump_dist > self.vision_jump_max_px:
+                    is_outlier = True
+                elif is_stale_obs and jump_dist > 60.0:
+                    is_outlier = True
+
+            if is_outlier:
+                need_frames = (
+                    self.vision_suspicious_reanchor_frames
+                    if (is_stale_obs or is_suspicious_region)
+                    else self.vision_reanchor_frames
+                )
+                if (
+                    self._vision_outlier_pos is not None
+                    and (cur_now - self._vision_outlier_ts) <= 1.2
+                    and math.hypot(obs_x - self._vision_outlier_pos[0], obs_y - self._vision_outlier_pos[1]) <= self.vision_reanchor_tol_px
+                ):
+                    self._vision_outlier_streak += 1
+                else:
+                    self._vision_outlier_streak = 1
+                self._vision_outlier_pos = (obs_x, obs_y)
+                self._vision_outlier_ts = cur_now
+                if self._vision_outlier_streak < need_frames:
+                    # 单帧/未确认离群跳变（如超时假点 (26,74)）：严禁覆写 cursor 与 est_cursor
+                    self.stats["vision_outlier_drops"] = int(self.stats.get("vision_outlier_drops", 0)) + 1
+                    return False
+                # 连续多帧稳定一致，确认发生真实大幅重定位：清零异常统计后放行重锚
+                self._vision_outlier_pos = None
+                self._vision_outlier_streak = 0
+                self.stats["vision_reanchors"] = int(self.stats.get("vision_reanchors", 0)) + 1
+            else:
+                self._vision_outlier_pos = None
+                self._vision_outlier_streak = 0
+
+            self.cursor = (obs_x, obs_y)
+            self._last_obs_ts = t_obs
 
             margin = 28.0
             in_bounds = (margin <= obs_x <= fw - margin) and (margin <= obs_y <= fh - margin)
@@ -1592,9 +1849,8 @@ class RemoteOverrideController:
                 self._lat_obs_ring.append((t_obs, obs_x, obs_y))
                 self._update_online_latency_locked(t_obs)
 
-            delayed = self._lookup_delayed_est_locked(t_obs - self._est_latency_s)
             if delayed is None:
-                return
+                return True
             est_dx, est_dy, del_cx, del_cy, del_acx, del_acy = delayed
 
             # 先做分轴 RLS 增益自适应与在途管线重投影，再计算残余 Smith 漂移（消除增益跳变引发的伪漂移）
@@ -1640,6 +1896,7 @@ class RemoteOverrideController:
                     maxlen=self._est_history.maxlen,
                 )
                 self._est_history = shifted
+            return True
 
     def _vision_worker(self) -> None:
         while not self._stop.is_set():
@@ -1823,6 +2080,8 @@ class RemoteOverrideController:
 
         if drift_ox != 0.0 or drift_oy != 0.0 or self._overshoot_until > 0.0:
             drift_att = max(0.0, min(1.0, (34.0 - core_dist) / 18.0))
+            if self.hold_deadband_enabled and self._in_hold:
+                drift_att *= max(0.0, min(1.0, (t_spd - 15.0) / max(15.0, self.hold_deadband_max_speed_px_s)))
             aim_x = max(8.0, min(fw - 8.0, raw_aim_x + drift_ox * drift_att + self._overshoot_vec[0]))
             aim_y = max(8.0, min(fh - 8.0, raw_aim_y + drift_oy * drift_att + self._overshoot_vec[1]))
             if t_bounds is not None:
@@ -1909,7 +2168,7 @@ class RemoteOverrideController:
                 err_x += (-uy) * arc_off
                 err_y += ux * arc_off
 
-        # 3) 滞回伴行带（HOLD）：进圈保持 0.72*kp 阻尼，稳跟不松垮
+        # 3) 滞回伴行带（HOLD）+ 滞回死区（2D 冻结 + 低速轴独立冻结，消除抖动框引起的高频抽搐）
         if self._in_hold:
             if core_dist >= self.hold_exit_px:
                 self._in_hold = False
@@ -1917,10 +2176,115 @@ class RemoteOverrideController:
             if core_dist <= self.hold_enter_px:
                 self._in_hold = True
 
-        if core_dist <= self.settle_px and t_spd < 18.0 and self._overshoot_until <= 0.0:
+        raw_err_x = tx - ex0
+        raw_err_y = ty - ey0
+        raw_err = math.hypot(raw_err_x, raw_err_y)
+        freeze_2d = False
+        axis_locked_x = False
+        axis_locked_y = False
+
+        if not self._in_hold:
+            self._hold_deadband_locked = False
+            self._hold_need_relock = False
+            self._hold_exit_streak = 0
+            self._axis_hold_locked = [False, False]
+            self._axis_hold_need_relock = [False, False]
+            self._axis_hold_enter_streak = [0, 0]
+            self._axis_hold_exit_streak = [0, 0]
+        elif self.hold_deadband_enabled and self._overshoot_until <= 0.0 and not (want_click and clicked != seq):
+            # 3.1) 2D 滞回死区：进入 3.5px 冻结（退出后需回 <2.0px 再锁），连续 3 拍 >5.0px 或高速逃逸解锁
+            if self._hold_deadband_locked:
+                if raw_err >= self.hold_exit_px or (
+                    t_spd > self.hold_deadband_max_speed_px_s * 1.6 and raw_err > self.hold_deadband_enter_px
+                ):
+                    self._hold_deadband_locked = False
+                    self._hold_need_relock = True
+                    self._hold_exit_streak = 0
+                elif raw_err > self.hold_deadband_exit_px:
+                    self._hold_exit_streak += 1
+                    if self._hold_exit_streak >= self.hold_deadband_exit_ticks:
+                        self._hold_deadband_locked = False
+                        self._hold_need_relock = True
+                        self._hold_exit_streak = 0
+                else:
+                    self._hold_exit_streak = 0
+            elif t_spd <= self.hold_deadband_max_speed_px_s:
+                enter_th = (
+                    self.hold_deadband_reenter_px
+                    if self._hold_need_relock
+                    else self.hold_deadband_enter_px
+                )
+                if raw_err <= enter_th:
+                    self._hold_deadband_locked = True
+                    self._hold_need_relock = False
+                    self._hold_exit_streak = 0
+                    self._axis_hold_locked = [True, True]
+                    self._axis_hold_need_relock = [False, False]
+                    self._axis_hold_enter_streak = [0, 0]
+                    self._axis_hold_exit_streak = [0, 0]
+
+            freeze_2d = self._hold_deadband_locked
+
+            # 3.2) 分轴低速滞回死区（如 Y 匀速移动而 X 静止带 ±3px 检测框抖动时，单独冻结 X 微调脉冲；
+            # 需低加速度且连续驻留，防止圆周象限零速穿越误锁）
+            if not freeze_2d:
+                ax_errs = (abs(raw_err_x), abs(raw_err_y))
+                ax_spds = (abs(svx), abs(svy))
+                ax_accs = (abs(ax_t), abs(ay_t))
+                for ax in (0, 1):
+                    if self._axis_hold_locked[ax]:
+                        if ax_errs[ax] >= self.hold_exit_px or (
+                            ax_spds[ax] > self.hold_axis_deadband_max_speed_px_s * 1.6
+                            and ax_errs[ax] > self.hold_deadband_enter_px
+                        ):
+                            self._axis_hold_locked[ax] = False
+                            self._axis_hold_need_relock[ax] = True
+                            self._axis_hold_enter_streak[ax] = 0
+                            self._axis_hold_exit_streak[ax] = 0
+                        elif ax_errs[ax] > self.hold_deadband_exit_px:
+                            self._axis_hold_exit_streak[ax] += 1
+                            if self._axis_hold_exit_streak[ax] >= self.hold_deadband_exit_ticks:
+                                self._axis_hold_locked[ax] = False
+                                self._axis_hold_need_relock[ax] = True
+                                self._axis_hold_enter_streak[ax] = 0
+                                self._axis_hold_exit_streak[ax] = 0
+                        else:
+                            self._axis_hold_exit_streak[ax] = 0
+                    elif (
+                        ax_spds[ax] <= self.hold_axis_deadband_max_speed_px_s
+                        and ax_accs[ax] <= 220.0
+                    ):
+                        enter_th_ax = (
+                            self.hold_deadband_reenter_px
+                            if self._axis_hold_need_relock[ax]
+                            else self.hold_deadband_enter_px
+                        )
+                        if ax_errs[ax] <= enter_th_ax:
+                            self._axis_hold_enter_streak[ax] += 1
+                            if self._axis_hold_enter_streak[ax] >= self.hold_deadband_exit_ticks:
+                                self._axis_hold_locked[ax] = True
+                                self._axis_hold_need_relock[ax] = False
+                                self._axis_hold_enter_streak[ax] = 0
+                                self._axis_hold_exit_streak[ax] = 0
+                        else:
+                            self._axis_hold_enter_streak[ax] = 0
+                    else:
+                        self._axis_hold_enter_streak[ax] = 0
+                axis_locked_x, axis_locked_y = self._axis_hold_locked[0], self._axis_hold_locked[1]
+
+        if freeze_2d or (
+            (not (self.hold_deadband_enabled and self._in_hold))
+            and core_dist <= self.settle_px
+            and t_spd < 18.0
+            and self._overshoot_until <= 0.0
+        ):
+            self._last_tremor_px_s = 0.0
             with self._lock:
-                self._est_vel[0] *= math.exp(-dt / 0.020)
-                self._est_vel[1] *= math.exp(-dt / 0.020)
+                decay_hold = math.exp(-dt / 0.015)
+                self._est_vel[0] *= decay_hold
+                self._est_vel[1] *= decay_hold
+                self._rem_cnt[0] = 0.0
+                self._rem_cnt[1] = 0.0
                 self._est_history.append(
                     (
                         now,
@@ -2014,16 +2378,22 @@ class RemoteOverrideController:
                 self._last_tremor_px_s = abs(tremor_v)
 
         # 5) 换算为小步长线性 HID 计数 + 小数余量累积（锁死在线性小步区）
+        if axis_locked_x:
+            out_vx = 0.0
+            nvx = evx * math.exp(-dt / 0.015)
+        if axis_locked_y:
+            out_vy = 0.0
+            nvy = evy * math.exp(-dt / 0.015)
         dx_px = out_vx * dt
         dy_px = out_vy * dt
         with self._lock:
             fx = dx_px / gx + self._rem_cnt[0]
             fy = dy_px / gy + self._rem_cnt[1]
             cap = self.max_micro_step_cnt
-            ix = max(-cap, min(cap, int(round(fx))))
-            iy = max(-cap, min(cap, int(round(fy))))
-            self._rem_cnt[0] = max(-1.0, min(1.0, fx - ix))
-            self._rem_cnt[1] = max(-1.0, min(1.0, fy - iy))
+            ix = 0 if axis_locked_x else max(-cap, min(cap, int(round(fx))))
+            iy = 0 if axis_locked_y else max(-cap, min(cap, int(round(fy))))
+            self._rem_cnt[0] = 0.0 if axis_locked_x else max(-1.0, min(1.0, fx - ix))
+            self._rem_cnt[1] = 0.0 if axis_locked_y else max(-1.0, min(1.0, fy - iy))
             self._est_vel[0] = nvx
             self._est_vel[1] = nvy
 
@@ -2123,6 +2493,8 @@ class RemoteOverrideController:
                 "hardware_latency_ms": round(self.hardware_latency_s * 1000.0, 1),
                 "target_noise_px": round(self._target_noise_px, 2),
                 "in_hold": self._in_hold,
+                "in_hold_deadband": self._hold_deadband_locked,
+                "axis_hold_locked": list(self._axis_hold_locked),
                 "human_pursuit_enabled": self.human_pursuit_enabled,
                 "aim_drift_px": round(math.hypot(self._drift_cur[0], self._drift_cur[1]), 1),
                 "in_reversal_lag": now < self._reversal_until,

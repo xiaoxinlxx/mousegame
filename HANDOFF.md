@@ -1,8 +1,15 @@
 # HANDOFF.md — 新 AI 接手说明
 
-最后更新：2026-12-15（D-068）
+最后更新：2026-12-16（D-069）
 
-> **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；全量单测 412 项全绿。
+> **仓库隔离（2026-12-10）**：本仓库已从 C:\Users\admin\Desktop\maple\mouse games 平移到 C:\Users\admin\Desktop\mousegame，与挂机端仓库互不嵌套、互不引用路径。文档与注释里的外部协作者已统一为中立表述——「通用共享内存画面输出（LocalKVM_Frame_v1，供外部本地进程只读订阅）」与「通用外部接管通道（127.0.0.1:24910，支持外部进程请求暂停挂机并转发相对控鼠/按键指令至硬件 HID）」。协议字段、端口默认值、web_settings.json 与配置结构均未改动；全量单测 416 项全绿。
+
+> **D-069 速览（`in_hold` 消抖死区 + One-Euro 目标平滑 + 视觉光标离群跳变门控，2026-12-16）**：
+> 基于 `session_20261216_211326_1` / `session_20261215_203221_2` 等实测异常日志完成三项闭环抗抖/防拉偏升级（主要改动 `tools/remote_override.py`）：
+> 1. `submit_target()` 入口加分轴 One-Euro 自适应滤波（`min_cutoff=1.6, beta=0.18, d_cutoff=1.2`，`>45px` 阶跃重置）；
+> 2. `_motion_step()` `in_hold` 加滞回死区（`<=3.5px` 冻结脉冲、连续 `3` 拍 `>5.0px` 解锁、追回 `<2.0px` 重锁；静止衰减 `human_aim_drift`；低加速低速分轴独立冻结）；
+> 3. 抽取 `apply_vision_observation()` 拦截离群跳变（`>150px` 或 `age>350ms` & `>60px`：超时/左上角/外边缘/出框观测需连续 `3` 帧一致方重锚，否则零改写 `est_cursor`）+ 石盘区内禁止误触发 `_home_cursor_to_center()`。
+> 4. 新增 4 项单测（含实测日志回放）：定向 64/64 OK，全量 416/416 OK，7 项 `--no-human` 基准全达标，回放验证倒计时 `in_hold` X 反向归 0 且 `(26, 74)` 拉偏归 `0.0 px`。
 
 > **D-068 速览（`LocalKVM_Frame_v1` 生产端重启自动重连与 seq/PID 自愈，2026-12-15）**：
 > 修复了 `maple` 退出（`writer_pid == 0`）并重启后 `mousegame` 无法继续抓帧的问题（`tracker/shared_frame_source.py` 中对应类为 `SharedFrameReader` 与 `LocalKVMSharedFrameSource`）：
@@ -32,7 +39,11 @@
 - 规则：**每次修改完成都要同步**（`AGENTS.md` 工作流程第 6 条），提交信息写清改了什么、验证了什么。
 
 ## 当前状态
-- **本轮（2026-12-15，D-068）：修复双机共享内存 `LocalKVM_Frame_v1` 在生产端（`maple`）退出并重启后无法继续抓帧的问题，新增 4 项模拟单测，全量 412/412 全绿。**
+- **本轮（2026-12-16，D-069）：完成 `in_hold` One-Euro 目标平滑 + 滞回死区冻结与视觉 `(26, 74)` 离群跳变门控优化，定向 64/64 与全量 416/416 单测全绿，7 项纯伺服基准与 3 份实测异常日志离线回放验证通过。**
+  - **改动范围**：`tools/remote_override.py`、`tools/input_controller.py`、`tools/web_gui_server.py`、`tools/bench_visual_servo.py`、`tests/test_remote_override.py`。
+  - **关键验收**：`tests/test_remote_override.py + tests/test_bench_visual_servo.py` **64/64 OK**；全量 `.venv\Scripts\python.exe -m unittest discover -s tests` **416/416 OK（65.899s）**；`--no-human` 7 项基准红线全达标；实测异常日志回放中 `session_20261216_211326_1` / `session_20261215_203221_2` 倒计时 `in_hold` X 反向归 `0`、`(26, 74)` 最大拉偏由 `536.8/537.3 px` 降至 `0.0 px`（`drops=2`）。
+  - **接手第一步**：在真实双机硬件环境下新跑 1~2 局验证实机开局 `in_hold` 静止稳定性与遮挡后无左上角甩飞（真机实测结果待确认）。
+- **上轮（2026-12-15，D-068）：修复双机共享内存 `LocalKVM_Frame_v1` 在生产端（`maple`）退出并重启后无法继续抓帧的问题，新增 4 项模拟单测，全量 412/412 全绿。**
   - **改动范围**：`tracker/shared_frame_source.py`（`SharedFrameReader` + `LocalKVMSharedFrameSource`）、`tests/test_shared_frame_source.py`（`ProducerRestartReconnectTests`）。
   - **关键验收**：`tests/test_shared_frame_source.py` **26/26 OK**；全量 `.venv\Scripts\python.exe -m unittest discover -s tests` **412/412 OK（44.412s）**。
   - **接手第一步**：在真实双机环境下启动 `mousegame` 与 `maple`，中途关闭并重启 `maple`，验证 `mousegame` 无需重启即可自动从 `LocalKVM_Frame_v1` 恢复出图与状态机检测（实机联调待确认）。

@@ -2552,3 +2552,23 @@ B 为 96 ms（48 ms×2 帧）——**帧率低会把停顿量化得更粗**（60
   - `tests/test_shared_frame_source.py`：**26/26 OK（0.063s）**（含新增 `ProducerRestartReconnectTests` 4 项模拟用例）；
   - 全量 `.venv\Scripts\python.exe -m unittest discover -s tests`：**412/412 OK（44.412s）**（真机联合重启验证待确认）。
 - 状态：生效。
+
+## D-069：One-Euro 目标自适应平滑 + in_hold 滞回死区 + 视觉光标离群跳变门控（2026-12-16）
+
+- 背景：实测异常日志（`session_20261216_211326_1`、`session_20261215_203221_2`、`session_20261215_200721_1`）定位到两类问题：① 进入 `in_hold=True` 后检测框存在 `1.9~3.9 px`（峰值 `14~27 px`）微抖，控制环仅作阻尼降增益而无脉冲死区，形成 100 ms 延迟下的高频反向锯齿微步；② 静止悬停光标被遮挡导致全图匹配超时（`cursor_age_ms = 498~530 ms`）及定位失败后无条件 `_home_cursor_to_center()` 甩飞，使视觉坐标连发两次 `(26, 74)`（`d=719~730 px`），直接通过 Smith 大偏差分支（`drift_mag > 120 -> 0.75`）将 `est_cursor` 单帧拉偏 `534~535 px`。
+- 决定：
+  1. **One-Euro 目标前置自适应滤波（`tools/remote_override.py::_OneEuroAxis`）**：
+     - 接在 `submit_target()` 内部 `α-β` 滤波器之前（保留原始 `_target` 与原始二阶差分 `_target_noise_px` 供 D-065 噪声底估计和遥测使用）；
+     - 选用 `min_cutoff=1.6, beta=0.18, d_cutoff=1.2`：经 `--no-human` 七项基准消融实测，比 `min_cutoff=1.0, beta=0.08`（后者引入过高非线性滞后导致 `latency_mismatch Drift95` 恶化至 `5.46~7.17 px`）能同时兼顾静止帧抖动抑制与 `circle/latency_mismatch` 高带宽（`Drift95=2.27 px`）；首帧、超时 `>0.35 s` 或 `>45 px` 阶跃大跳立即 `reset`，保障阶跃 `0.0%` 超调。
+  2. **`in_hold` 滞回死区（2D + 低加速度低速分轴冻结）**：
+     - 2D 滞回：`core_dist` 进入 `_in_hold` 且低速（`t_spd <= 35 px/s`）下，去漫游纯误差 `raw_err <= 3.5 px` 锁死零脉冲输出（并衰减静止期 `human_aim_drift` 防止自扰退出），单拍毛刺不解锁，连续 `3` 拍 `>5.0 px`（或出 `hold_exit_px` / 高速逃逸）解锁，解锁后需追回 `< 2.0 px` 重新锁死（同步豁免 `in_hold` 内的旧 `settle_px=5.0` 提前截断，防止停在 `4.5 px` 卡死无法重锁）；
+     - 分轴滞回：加 `|acc| <= 220 px/s²` 与连续 `3` 拍驻留门控（避免圆周象限零速穿越误锁引起径向外偏）后，对单轴 `<= 22 px/s` 的静止轴独立冻结输出。
+  3. **视觉离群跳变门控与石盘区归位保护（`apply_vision_observation()` + `_vision_step()`）**：
+     - 单帧位置相对 Smith 预测偏移 `> 150 px` 或（`obs_age_ms > 350 ms` 且 `> 60 px`）时，禁止单帧直接覆写 `cursor` / `_est_pos`；若观测超时、落在左上角（`<120, <120`）、画面外边缘（`<40 px`）或超出石盘框外扩 `60 px`，需连续 **`3`** 帧位置一致（实机 `(26, 74)` 连续出现 2 次即被全部拦截）才重锚；常规内区新鲜观测大跳需连续 **`2`** 帧位置一致才重锚；
+     - `_consec_locate_fail >= 3` 时，若 `_est_pos` 仍在石盘框内或靠近目标 `45 px`，严禁执行 `_home_cursor_to_center()`。
+- 影响面：`tools/remote_override.py`、`tools/input_controller.py`、`tools/web_gui_server.py`、`tools/bench_visual_servo.py`、`tests/test_remote_override.py`（`web_settings.json` 本轮未修改以保留用户已有改动，缺省即采用上述默认值）。未修改 `tracker/` 视觉识别主干与接管协议。
+- 验证：
+  - 定向单测：`tests/test_remote_override.py` + `tests/test_bench_visual_servo.py` **64/64 OK（61.241s）**（含新增 4 项 D-069 单测与真实日志离线回放验证）；
+  - 全量单测：`.venv\Scripts\python.exe -m unittest discover -s tests` **416/416 OK（65.899s）**；
+  - `--no-human` 7 项基准红线全达标、`session_20261216_211326_1` / `session_20261215_203221_2` 离线回放倒计时 `in_hold` X 反向归 `0` 且 `(26, 74)` 拉偏归 `0.0 px`（实机复测待确认）。
+- 状态：生效。

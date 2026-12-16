@@ -9,7 +9,9 @@
    点击偏移 ±3~5 px、驻留 60~120 ms、down/up 成对。
 """
 
+import glob
 import json
+import math
 import socket
 import struct
 import threading
@@ -27,6 +29,7 @@ from tools.override_client import (
 from tools.remote_override import (
     LocateResult,
     RemoteOverrideController,
+    _OneEuroAxis,
 )
 
 
@@ -1501,6 +1504,295 @@ class RemoteToggleTests(unittest.TestCase):
         ctrl.submit_target(650.0, 300.0)
         ctrl._motion_step(0.010)
         self.assertEqual(ctrl._last_tremor_px_s, 0.0, "human_pursuit_enabled=False 时必须归零")
+
+    def test_one_euro_suppresses_low_speed_jitter_without_high_speed_lag(self):
+        """D-069：One-Euro 静止期大幅压制 ±3px 检测框抖动，高速斜坡与阶跃大跳仍保持低滞后与零过冲。"""
+        import random
+
+        # 1) 1D 滤波器：静止叠加 ±3px 振荡噪声，输出峰峰值应明显衰减
+        oe = _OneEuroAxis(min_cutoff=1.6, beta=0.18, d_cutoff=1.2)
+        rng = random.Random(101)
+        outs_static = []
+        for i in range(60):
+            noisy = 500.0 + (2.8 if (i % 2 == 0) else -2.8) + rng.uniform(-0.6, 0.6)
+            outs_static.append(oe.filter(noisy, 0.030))
+        steady_std = float(np.std(outs_static[15:]))
+        self.assertLess(steady_std, 1.35, f"静止框抖动方差应显著衰减，实际 std={steady_std:.2f}px")
+
+        # 2) 高速 240 px/s 斜坡：稳态跟随滞后应控制在 ~10ms（<3.0px）以内
+        oe_ramp = _OneEuroAxis(min_cutoff=1.6, beta=0.18, d_cutoff=1.2)
+        errs_ramp = []
+        for i in range(50):
+            true_x = 100.0 + 240.0 * (i * 0.030)
+            y = oe_ramp.filter(true_x, 0.030)
+            if i >= 20:
+                errs_ramp.append(abs(true_x - y))
+        self.assertLess(max(errs_ramp), 3.0, f"高速斜坡 One-Euro 滞后过大: max={max(errs_ramp):.2f}px")
+
+        # 3) 控制器端：+160px 大阶跃立刻重置 One-Euro，避免把大跳拖慢或反向超调
+        clock = [0.0]
+        prov = MockFrameProvider(cursor=(400.0, 300.0), width=1366, height=768)
+
+        class _NoopClient:
+            def start(self, **kw): pass
+            def end(self, **kw): pass
+            def move_rel(self, dx, dy): pass
+
+        ctrl = RemoteOverrideController(
+            _NoopClient(), prov, template=prov.patch, hardware_latency_s=0.0, clock=lambda: clock[0]
+        )
+        ctrl._active = True
+        ctrl._reset_dual_loop_state((400.0, 300.0))
+        ctrl.submit_target(400.0, 300.0)
+        clock[0] += 0.030
+        ctrl.submit_target(560.0, 300.0)
+        self.assertAlmostEqual(ctrl._smooth_target[0], 560.0, places=3)
+
+    def test_in_hold_hysteresis_deadband_freezes_and_relocks(self):
+        """D-069：in_hold 滞回死区在 <=3.5px 冻结（0 脉冲），单拍毛刺不解锁，连续 3 拍 >5px 解锁、追回 <2px 重锁；含分轴静音。"""
+        import random
+
+        clock = [1.0]
+        prov = MockFrameProvider(cursor=(500.0, 300.0), width=1366, height=768)
+        moves: list[tuple[int, int]] = []
+
+        class _Client:
+            def start(self, **kw): pass
+            def end(self, **kw): pass
+            def move_rel(self, dx, dy):
+                moves.append((dx, dy))
+                prov.cursor[0] += dx
+                prov.cursor[1] += dy
+
+        ctrl = RemoteOverrideController(
+            _Client(),
+            prov,
+            template=prov.patch,
+            hardware_latency_s=0.0,
+            human_pursuit_enabled=True,
+            human_pause_enabled=False,
+            human_aim_drift_px=5.0,
+            arc_max_ratio=0.0,
+            rng=random.Random(7),
+            clock=lambda: clock[0],
+            sleeper=lambda _: None,
+        )
+        ctrl._active = True
+        ctrl._reset_dual_loop_state((500.0, 300.0))
+        ctrl.cursor = (500.0, 300.0)
+
+        # 1) 目标距光标 <= 3.5px -> 进入 _in_hold 并锁死 2D 死区，静止抖动 25 拍零脉冲
+        for i in range(25):
+            clock[0] += 0.010
+            tx = 502.5 + (0.6 if i % 2 == 0 else -0.6)
+            ctrl.submit_target(tx, 301.2)
+            ctrl._motion_step(0.010)
+        self.assertTrue(ctrl._in_hold)
+        self.assertTrue(ctrl._hold_deadband_locked)
+        frozen_moves_before = len(moves)
+        for i in range(15):
+            clock[0] += 0.010
+            tx = 502.2 + (0.9 if i % 2 == 0 else -0.9)
+            ctrl.submit_target(tx, 300.8)
+            ctrl._motion_step(0.010)
+        self.assertEqual(len(moves), frozen_moves_before, "2D 死区锁死期不应发送任何 move_rel 脉冲")
+
+        # 2) 单拍 >5.0px 检测毛刺不应提前解锁
+        ctrl.one_euro_enabled = False
+        clock[0] += 0.010
+        ctrl._smooth_target = (506.0, 300.0)
+        ctrl._target = (506.0, 300.0)
+        ctrl._motion_step(0.010)
+        self.assertTrue(ctrl._hold_deadband_locked, "单拍 >5.0px 毛刺不得立即打破死区锁死")
+        self.assertEqual(len(moves), frozen_moves_before)
+
+        # 3) 连续 3 拍 >5.0px（约 6.5px）解锁并追随，直到追回 <2.0px 后重锁
+        for _ in range(3):
+            clock[0] += 0.010
+            ctrl._smooth_target = (506.5, 300.0)
+            ctrl._target = (506.5, 300.0)
+            ctrl._motion_step(0.010)
+        self.assertFalse(ctrl._hold_deadband_locked, "连续 >=3 拍 >5.0px 应退出死区锁死")
+        for _ in range(35):
+            clock[0] += 0.010
+            ctrl.submit_target(506.5, 300.0)
+            ctrl._motion_step(0.010)
+        self.assertGreater(len(moves), frozen_moves_before)
+        self.assertTrue(ctrl._hold_deadband_locked, "追回 <2.0px 后应重新锁死死区")
+
+        # 4) 分轴低速死区：Y 轴 120 px/s 匀速移动，X 静止带 ±2.5px 帧抖动 -> Y 正常追随且 X 脉冲冻结
+        moves.clear()
+        ctrl._reset_dual_loop_state((500.0, 300.0))
+        ctrl.one_euro_enabled = True
+        ctrl.human_pursuit_enabled = False
+        for i in range(60):
+            clock[0] += 0.010
+            t_cur = clock[0] - 1.0
+            nx = 500.0 + (2.5 if (i // 3) % 2 == 0 else -2.5)
+            ny = 300.0 + 120.0 * t_cur
+            if i % 3 == 0:
+                ctrl.submit_target(nx, ny)
+            ctrl._motion_step(0.010)
+        dx_tail = [abs(dx) for (dx, _dy) in moves[-25:]]
+        dy_tail = [abs(dy) for (_dx, dy) in moves[-25:]]
+        self.assertLessEqual(sum(dx_tail), 1, f"Y 移动 + X 静止抖动时 X 轴应基本冻结: {dx_tail}")
+        self.assertGreater(sum(dy_tail), 5, "Y 轴运动跟随不应被 X 轴死区阻断")
+
+    def test_vision_outlier_jump_gating_blocks_false_26_74_and_allows_confirmed_reanchor(self):
+        """D-069：拦截 (26,74) 超时假跳变、防止目标区内定位失败误甩左上角、确认连续一致才允许重锚。"""
+        clock = [10.0]
+        prov = MockFrameProvider(cursor=(688.0, 355.0), width=1366, height=768)
+        home_moves: list[tuple[int, int]] = []
+
+        class _Client:
+            def start(self, **kw): pass
+            def end(self, **kw): pass
+            def move_rel(self, dx, dy):
+                home_moves.append((dx, dy))
+
+        ctrl = RemoteOverrideController(
+            _Client(), prov, template=prov.patch, hardware_latency_s=0.100, clock=lambda: clock[0], sleeper=lambda _: None
+        )
+        ctrl._active = True
+        ctrl._reset_dual_loop_state((681.0, 361.2))
+        ctrl.cursor = (688.0, 355.0)
+        ctrl.submit_target(681.4, 363.2, bounds=(305, 115, 754, 502))
+
+        # 1) 石盘有效区内光标被遮挡连续 4 次 locate 失败：严禁调用 _home_cursor_to_center()
+        orig_wait = prov.wait_new_frame
+        prov.wait_new_frame = lambda fid, timeout=0.05: (np.zeros((768, 1366, 3), np.uint8), False, fid + 1)
+        try:
+            for _ in range(4):
+                clock[0] += 0.025
+                ctrl._vision_step()
+            self.assertEqual(len(home_moves), 0, "光标位于石盘目标区内时定位失败禁止甩往左上角归位")
+        finally:
+            prov.wait_new_frame = orig_wait
+
+        # 2) 连续 2 次超时 (26, 74) 假观测（实机 age=498ms / 514ms）必须完全拦截，est_pos 零拉偏
+        est_before = list(ctrl._est_pos)
+        ok1 = ctrl.apply_vision_observation(26.0, 74.0, t_obs=10.0, now=10.498, fw=1366, fh=768)
+        ok2 = ctrl.apply_vision_observation(26.0, 74.0, t_obs=10.49, now=11.004, fw=1366, fh=768)
+        self.assertFalse(ok1)
+        self.assertFalse(ok2)
+        self.assertEqual(ctrl._est_pos, est_before, "(26,74) 离群假点绝对不能拉偏 est_cursor")
+        self.assertEqual(ctrl.cursor, (688.0, 355.0), "被拦截假点不得污染 self.cursor")
+        self.assertEqual(ctrl.stats["vision_outlier_drops"], 2)
+
+        # 3) 回到真实区域且新鲜观测（或连续确认 2 帧一致的真实大位移），允许重锚恢复
+        clock[0] = 11.10
+        ok_real1 = ctrl.apply_vision_observation(420.0, 260.0, t_obs=11.07, now=11.10, fw=1366, fh=768)
+        self.assertFalse(ok_real1, "第 1 帧内区大跳 (>150px) 应等待第 2 帧确认")
+        ok_real2 = ctrl.apply_vision_observation(425.0, 262.0, t_obs=11.10, now=11.13, fw=1366, fh=768)
+        self.assertTrue(ok_real2, "连续 2 帧新鲜内区一致大位移应允许重锚恢复")
+        self.assertEqual(ctrl.stats["vision_reanchors"], 1)
+        self.assertLess(ctrl._est_pos[0], 560.0)
+
+    def test_real_session_logs_offline_replay_eliminates_hold_jitter_and_cursor_jump(self):
+        """D-069：用实测异常日志回放，验证 in_hold 倒计时/全程抽搐收敛且 (26,74) 不再拉偏 est_cursor。"""
+        import random
+        from tools.bench_visual_servo import DelayedCursorPlant
+
+        targets_logs = []
+        for pat in ("session_20261216_211326_1*.jsonl", "session_20261215_203221_2*.jsonl"):
+            found = sorted(glob.glob(f"outputs/sessions/{pat}"))
+            if found:
+                targets_logs.append(found[0])
+        if not targets_logs:
+            self.skipTest("实测异常 session 日志不在本地，跳过离线回放验证")
+
+        def _count_x_rev(xs, eps=0.25):
+            dxs = [xs[k] - xs[k - 1] for k in range(1, len(xs))]
+            signs = [1 if d > eps else (-1 if d < -eps else 0) for d in dxs]
+            signs = [s for s in signs if s != 0]
+            return sum(1 for a, b in zip(signs, signs[1:]) if a * b < 0)
+
+        def _run_log(fp: str, enable_fix: bool):
+            with open(fp, encoding="utf-8") as fh:
+                rows = [json.loads(l) for l in fh if l.strip() and '"motion"' in l]
+            cp0 = rows[0]["motion"]["cursor_point"]
+            plant = DelayedCursorPlant(
+                init_cursor=(float(cp0[0]), float(cp0[1])),
+                act_delay_s=0.050,
+                sens_delay_s=0.050,
+                gain_fn=lambda _t: (1.0, 1.0),
+                rng=random.Random(17),
+            )
+            ctrl = RemoteOverrideController(
+                plant,
+                plant,
+                template=plant.patch,
+                hardware_latency_s=0.100,
+                human_pursuit_enabled=True,
+                one_euro_enabled=enable_fix,
+                hold_deadband_enabled=enable_fix,
+                vision_jump_gating_enabled=enable_fix,
+                rng=random.Random(47),
+                clock=plant.clock,
+                sleeper=lambda _: None,
+            )
+            ctrl._active = True
+            ctrl._reset_dual_loop_state((float(cp0[0]), float(cp0[1])))
+            ctrl.cursor = (float(cp0[0]), float(cp0[1]))
+
+            motion_t = 0.010
+            vision_t = 0.025
+            cd_ec_xs, cd_steps = [], []
+            jump_max_step = 0.0
+            prev_ec = tuple(ctrl._est_pos)
+            injected_false = 0
+            for r in rows:
+                t = float(r["time_offset_sec"])
+                while motion_t <= t + 1e-9:
+                    plant.advance_to(motion_t)
+                    if motion_t >= vision_t:
+                        ctrl._vision_step()
+                        vision_t += 0.025
+                    ctrl._motion_step(0.010)
+                    motion_t += 0.010
+                plant.advance_to(t)
+                m = r["motion"]
+                tp = m["target_point"]
+                cp = m["cursor_point"]
+                age_ms = float(m.get("cursor_age_ms") or 0.0)
+                ctrl.submit_target(
+                    tp[0],
+                    tp[1],
+                    confidence=float(r.get("confidence") or 1.0),
+                    bounds=r.get("dialog_roi"),
+                )
+                # 将日志中真实发生的 (26, 74) 超时观测回放注入（仅取首次和第 2 次上报时刻）
+                if abs(cp[0] - 26.0) < 1.0 and abs(cp[1] - 74.0) < 1.0 and injected_false < 2 and age_ms > 450.0:
+                    if injected_false == 0 or age_ms < 520.0:
+                        ec_pre = tuple(ctrl._est_pos)
+                        ctrl.apply_vision_observation(
+                            cp[0], cp[1], t_obs=max(0.0, t - age_ms / 1000.0), now=t, fw=1366, fh=768
+                        )
+                        ec_post = tuple(ctrl._est_pos)
+                        jump_max_step = max(
+                            jump_max_step, math.hypot(ec_post[0] - ec_pre[0], ec_post[1] - ec_pre[1])
+                        )
+                        injected_false += 1
+                ec_now = tuple(ctrl._est_pos)
+                if 1.2 <= t < 4.7 and ctrl._in_hold:
+                    cd_ec_xs.append(ec_now[0])
+                    cd_steps.append(math.hypot(ec_now[0] - prev_ec[0], ec_now[1] - prev_ec[1]))
+                prev_ec = ec_now
+            return {
+                "cd_rev": _count_x_rev(cd_ec_xs),
+                "cd_step": (sum(cd_steps) / len(cd_steps)) if cd_steps else 0.0,
+                "jump_step": jump_max_step,
+                "drops": ctrl.stats["vision_outlier_drops"],
+            }
+
+        for log_path in targets_logs:
+            res_old = _run_log(log_path, enable_fix=False)
+            res_new = _run_log(log_path, enable_fix=True)
+            self.assertGreater(res_old["jump_step"], 400.0, f"未开启门控时应复现 (26,74) 大拉偏: {res_old}")
+            self.assertEqual(res_new["jump_step"], 0.0, f"(26,74) 假点不得再拉偏 est_cursor: {res_new}")
+            self.assertGreaterEqual(res_new["drops"], 1)
+            self.assertLessEqual(res_new["cd_rev"], 2, f"倒计时 in_hold X 反向次数应近零: {res_new}")
+            self.assertLess(res_new["cd_step"], 0.15, f"倒计时 in_hold 平均步长应近零: {res_new}")
 
 
 if __name__ == "__main__":

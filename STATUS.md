@@ -1,9 +1,28 @@
 # STATUS.md — 项目状态
 
-最后更新：2026-12-15
+最后更新：2026-12-16
 
 ## 已完成
-### 本次：LocalKVM_Frame_v1 生产端重启后自动重连与 seq/PID 回退自愈（D-068，2026-12-15）
+### 本次：One-Euro 目标平滑 + in_hold 滞回死区 + 视觉光标离群跳变门控（D-069，2026-12-16）
+
+- **实测问题复现与根因定位（`session_20261216_211326_1`、`session_20261215_203221_2`、`session_20261215_200721_1`）**：
+  1. **`in_hold` 高频锯齿抽搐**：`submit_target()` 缺少低速自适应预平滑，且 `_motion_step()` 在 `_in_hold` 期间仅将 `kp` 乘 `0.82`、无脉冲滞回死区（`settle_px` 支路受 `t_spd < 18.0` 限制，微抖即失效且 `human_aim_drift` 在静止期继续拉偏），导致静止与单轴匀速段跟随目标抖动产生高频反向微步。
+  2. **`(26, 74)` 700px 级假瞬移拉偏**：光标在目标上静止/被遮挡后，视觉全图定位超时（`cursor_age_ms = 498~530 ms`）且 `_consec_locate_fail >= 3` 无条件触发 `_home_cursor_to_center()` 甩向左上角，同时 `_vision_step()` 对回传 `obs=(26, 74)` 无离群门控，触发 `drift_mag > 120 -> gain_c=0.75` 直接单帧把 `est_cursor` 拉偏 `534~535 px`；实测日志中 `(26, 74)` 均以 `age > 498 ms` 连续上报 2 次才恢复。
+- **核心改动（`tools/remote_override.py`、`tools/input_controller.py`、`tools/web_gui_server.py`、`tools/bench_visual_servo.py`）**：
+  1. **One-Euro 目标速度自适应滤波（`_OneEuroAxis` + `submit_target`）**：`min_cutoff=1.6, beta=0.18, d_cutoff=1.2`（`>45px` 大跳/首帧/超时立即重置），静止压制 2~5 px 检测抖动、高速零滞后；原始输入保留用于 D-065 `_target_noise_px` 与日志 `target_point`。
+  2. **`in_hold` 滞回死区**：2D 进入 `<= 3.5 px` 冻结脉冲（0 `move_rel`），单拍毛刺抗扰、连续 `3` 拍 `> 5.0 px` 或高速逃逸解锁、追回 `< 2.0 px` 重锁；静止期渐减 `human_aim_drift` 避免拉出死区；低加速度（`<=220 px/s²`）与低速（`<=22 px/s`）单轴支持独立冻结；`in_hold` 期间移除旧 `settle_px` 对 `< 2.0 px` 重锁的提前截断。
+  3. **视觉离群跳变门控与石盘区归位保护（`apply_vision_observation` + `_vision_step`）**：单帧跳变 `> 150 px`（或 `age > 350 ms` 且 `> 60 px`）禁止直接覆写 `cursor`/`_est_pos`；超时/左上角（`<120,<120`）/外边缘（`<40px`）/出石盘框（外扩 `60px`）可疑观测需连续 `3` 帧位置一致（`<= 45 px`）方重锚，常规内区大跳需连续 `2` 帧一致方重锚；`_est_pos` 在石盘有效区或目标 `45 px` 内时连续定位失败严禁触发 `_home_cursor_to_center()`。
+- **验证结果**：
+  - **定向单测**（`tests/test_remote_override.py` + `tests/test_bench_visual_servo.py`，含新增 4 项单测与真实日志离线回放验证）：**64/64 OK（61.241s）**。
+  - **纯伺服基准**（`tools/bench_visual_servo.py --no-human --latency-ms 100`）：全 7 项基准均满足验收红线——`step overshoot=0.0% / settle=445.0ms`、`ramp RMSE=4.11px / Lag=+17.6ms`、`sinusoid RMSE=14.95px / p90=29.65px / Lag=+17.7ms`、`circle RMSE=4.87px / p90=7.25px / Lag=+3.6ms / rad=+4.27px`、`random RMSE=17.40px / p90=22.90px / Lag=+15.1ms`、`gain_mismatch p1=[0.27,0.9]s / p2=[0.2,0.3]s / Drift95=4.36px`、`latency_mismatch radial=+5.36px / Drift95=2.27px / Rev=0.00%`；拟人模式（`--latency-ms 100`）动态均值 `Rev% <= 1.47%`、`circle/ramp/latency_mismatch <=30px 100%`。
+  - **实测异常日志离线闭环回放 A/B**：
+    - `session_20261216_211326_1`：倒计时 `in_hold` X 反向 **`7 → 0`**（步长 `0.287 → 0.104 px`），全程 `in_hold` 反向 **`66 → 42`**（步长 `2.65 → 1.63 px`），`(26, 74)` 拉偏 **`536.8 → 0.0 px`**（`drops=2`），`<=30px 99.4% → 99.7%`。
+    - `session_20261215_203221_2`：倒计时 `in_hold` X 反向 **`3 → 0`**（步长 `0.182 → 0.011 px`），全程 `in_hold` 反向 **`40 → 26`**（步长 `3.31 → 2.06 px`），`(26, 74)` 拉偏 **`537.3 → 0.0 px`**（`drops=2`）。
+    - `session_20261215_200721_1`：全程 `in_hold` X 反向 **`43 → 29`**（步长 `2.41 → 2.24 px`），反转率 `3.59% → 3.32%`。
+  - **全量回归**（沙箱外允许访问 `Ultralytics\settings.json`）：`.venv\Scripts\python.exe -m unittest discover -s tests` → **Ran 416 / OK（65.899s）**。
+- **待确认**：真实双机硬件实测开局后，在遮挡场景及长时间 `in_hold` 下确认新固件平滑手感与无左上角甩飞（真机实测待确认）。
+
+### 上轮：LocalKVM_Frame_v1 生产端重启后自动重连与 seq/PID 回退自愈（D-068，2026-12-15）
 
 - **根因定位（`tracker/shared_frame_source.py`）**：
   1. 原 `LocalKVMSharedFrameSource._open()` 未拒绝 `writer_pid == 0` 或刚创建的 LKVM 全零缓冲（`>= HEADER_SIZE_V1 + 2 * LKVM_MIN_SLOT_SIZE`），重开窗口期容易静默降级为 `"bare"`（`seq_policy="none"`）导致彻底丢失 LKVM 头部与 `writer_pid` 校验；同时旧 `_drop_handle()` 未清空 `latest_frame` 且 `_pump()`/`_open()`/`wait_new_frame()` 缺少统一锁与跨重启的 `last_pid` / `last_seq` 状态追踪。
